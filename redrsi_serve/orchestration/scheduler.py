@@ -172,13 +172,14 @@ class CentralGPUScheduler:
         now = time.monotonic()
         if not pending or self._stop_ev.is_set() or now < self._profile_retry_after:
             return
-        if self._last_profile_finished is not None and now-self._last_profile_finished < self.profile_min_interval_sec:
+        cold = getattr(self.engine, "disable_hot_runtime", False)
+        if not cold and self._last_profile_finished is not None and now-self._last_profile_finished < self.profile_min_interval_sec:
             return
-        if not getattr(self.engine, "disable_hot_runtime", False):
-            with self._ready_q.mutex:
-                if any(not x.fut.done() and x.priority < 2 for x in self._ready_q.queue):
-                    return
-        if now-pending['since'] < self.profile_max_age_sec:
+        with self._ready_q.mutex:
+            has_hot_waiting = any(not x.fut.done() and x.priority < 2 for x in self._ready_q.queue)
+        if has_hot_waiting:
+            return
+        if not cold and now-pending['since'] < self.profile_max_age_sec:
             if not self._ready_q.empty() or now-self._last_dispatch_finished < self.profile_idle_grace_sec:
                 return
         # This runs only in the GPU consumer, never alongside validation. Several

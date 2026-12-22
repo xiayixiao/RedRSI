@@ -41,8 +41,28 @@ class ColdSchedulingTests(TestCase):
 
     @patch("redrsi_serve.orchestration.scheduler.compute_roofline_bounds", return_value={})
     @patch("redrsi_serve.orchestration.scheduler.time.monotonic", return_value=100)
-    def test_profile_waits_for_idle_window_or_max_age(self, clock, _roofline):
+    def test_cold_profile_runs_before_next_queued_restart(self, clock, _roofline):
         s = self.scheduler
+        s._last_dispatch_finished = 100
+        waiting = self.enqueue(1, 99)
+        s._schedule_profile()
+        s._maybe_profile()
+        s.engine.collect_fast_profile.assert_called_once()
+        self.assertIsNone(s._pending_profile)
+        self.assertIs(s._next_ready_item(), waiting)
+
+        # A second acceptance can arrive inside the normal profile cooldown.
+        clock.return_value = s._last_dispatch_finished = 110
+        s._schedule_profile()
+        s._maybe_profile()
+        self.assertEqual(s.engine.collect_fast_profile.call_count, 2)
+        self.assertIsNone(s._pending_profile)
+
+    @patch("redrsi_serve.orchestration.scheduler.compute_roofline_bounds", return_value={})
+    @patch("redrsi_serve.orchestration.scheduler.time.monotonic", return_value=100)
+    def test_mixed_mode_profile_waits_for_idle_window_or_max_age(self, clock, _roofline):
+        s = self.scheduler
+        s.engine.disable_hot_runtime = False
         s._last_dispatch_finished = 99
         s._schedule_profile()
         s._maybe_profile()
