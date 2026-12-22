@@ -7,6 +7,14 @@ This file is the machine-readable operating interface for coding agents (**Claud
 > - Do **not** print or commit raw API keys (`.redrsi.env` is gitignored).
 > - Report **only** verified numbers read directly from `runs/latest/shared_board.json` or the ablation JSON output; never invent metrics.
 
+## Cold-only evaluation (Track A)
+
+This branch supports only `cold_only` for live optimization. Parallel agents can explore concurrently, share findings and adjust the specialist team. The scheduler evaluates ready candidates one at a time in FIFO order.
+
+- Rank proposals by expected inference gains on the full workload. Never reject a proposal because it requires a restart or cannot be hot-swapped.
+- After preflight and applicable unit tests pass, start fresh workers and reload the model weights. Verify numerical accuracy against the frozen reference, run one untimed full-workload warmup, then measure the full workload. Exclude startup and warmup time from the score.
+- Keep hot updates, in-place graph recapture, weight residency, explicit prefetch, cross-process compiler cache reuse, FastProbe and MatchedWave disabled. Native graph capture during worker startup remains available.
+
 ---
 
 ## Deterministic 4-Step State Machine
@@ -56,7 +64,7 @@ Inspect the returned JSON fields:
 
 ### Step 2A — Track A: Run Live Autonomous RSI Optimization
 
-Start from the unmodified minimal baseline (`--minimal-baseline`, `1.00x`) using the pod's installed engine snapshot (`--engine-src auto`, leaves global `site-packages` untouched):
+Start a fresh run from the unmodified minimal baseline. The controller snapshots the installed engine into the run directory and leaves global `site-packages` untouched. The search budget starts after baseline lock. Keep parallel exploration and workflow evolution enabled by default.
 
 ```bash
 ./redrsi-serve start \
@@ -64,12 +72,15 @@ Start from the unmodified minimal baseline (`--minimal-baseline`, `1.00x`) using
   --engine-src auto \
   --engine-kind "${ENGINE_KIND:-auto}" \
   --minimal-baseline \
-  --allow-cold-restart \
+  --evaluation-mode cold_only \
+  --agent-mode parallel \
   --max-minutes "${MAX_MINUTES:-30}" \
   --daemon
 ```
 
 **Headless Monitoring Loop (No TTY Required):**
+Record the run directory printed by `start`. After baseline lock, verify that `runs/latest` points to this run and that `search_protocol.json` records `evaluation_mode` as `cold_only` and `agent_mode` as `parallel` for the command above.
+
 Poll every 30–60 seconds until `status` in `runs/latest/shared_board.json` becomes a terminal state (`"stopped"`, `"converged"`, or `"stopped_error"`), or until the user's requested trial/time budget is reached:
 
 ```bash
@@ -105,6 +116,8 @@ python3 engines/run_3way_ablation.py \
 ---
 
 ### Step 3 — Return Machine-Readable Verdict
+
+For Track A, confirm that the same run's `shared_board.json` also reports `evaluation_mode` as `cold_only`. If the evidence is missing or inconsistent, report the discrepancy and leave the evaluation mode unverified. Skip this check for the demo and Track B.
 
 Read the final artifact (`runs/latest/shared_board.json` for Track A / 0-GPU Demo, or `runs/ablation_result.json` for Track B) and return a concise JSON summary:
 
