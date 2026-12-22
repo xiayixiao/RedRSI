@@ -29,6 +29,10 @@ Agent 根据完整负载下的推理收益选择优化方向。控制器在去�
 
 恢复历史实验时，原始日志仍供审计。旧热更新和快速筛选的拒绝记录不再参与候选去重、无收益计数、专家缩编或 Agent 提示。首次迁移通过现存看板和 `attempts.jsonl` 重建计数。若日志不完整，只能恢复仍有记录的结果。已有的接受版本和性能基线继续沿用。
 
+每次实验在 `<run_dir>/engine` 使用独立 Git 仓库。新实验通过 `--engine-src` 指定源码，避免把已有仓库用作输出目录。`--resume-dir` 会核对看板中的提交、暂存区、已跟踪文件和配置快照。发现不一致时会拒绝续跑，保留本地修改。
+
+如果回滚时停服失败，控制器仍会尝试恢复源码和配置。任一回滚步骤报错时，控制器取消排队候选并以 `stopped_error` 结束实验，即使设置了 `--keep-server-alive` 也会尝试停服。可在 `attempts.jsonl` 中查看原始拒绝原因和 `eval_telemetry.rollback_error`。
+
 运行 `PYTHONPATH=. python3 -m unittest discover -s checks` 可单独验证冷启动路径。
 
 ---

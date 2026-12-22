@@ -72,7 +72,7 @@ from redrsi_serve.runtime.hardware import (
     detect_engine_kind,
     prefer_runtime_cuda_evidence,
 )
-from redrsi_serve.source_control import clone_independent
+from redrsi_serve.source_control import WorkspaceIsolationError, clone_independent, engine_file, validate_engine_workspace
 from redrsi_serve.workload_observation import observe_sglang_workers
 
 
@@ -478,8 +478,15 @@ class EngineWorkspaceMixin:
         # Sync exact `engine` & `hook_site` from master so both P and D run 100% byte-identical engine code!
         self._sync_rel_paths_to_decode(self.run_dir, ["engine", "hook_site"])
 
+    def _validate_engine_workspace(self, *, allow_uninitialized: bool = False) -> None:
+        validate_engine_workspace(
+            self.run_dir, self.engine_dir, allow_uninitialized=allow_uninitialized,
+            source_engine_dir=self.source_engine_dir if self.source_engine_spec not in ("", "auto") else None,
+        )
+
     def prepare_workspace(self) -> Dict[str, Any]:
         self.run_dir.mkdir(parents=True, exist_ok=True)
+        self._validate_engine_workspace(allow_uninitialized=True)
         clean_ref: Optional[str] = None
         if not (self.engine_dir / ".git").exists():
             use_installed = self.source_engine_spec in ("", "auto") or not (self.source_engine_dir / ".git").exists()
@@ -499,6 +506,7 @@ class EngineWorkspaceMixin:
                 if not self._bootstrap_engine_from_installed_packages(self.engine_dir):
                     raise RuntimeError("Could not locate git engine repo or installed `sglang`/`vllm` Python package")
 
+        self._validate_engine_workspace()
         self.engine_kind = detect_engine_kind(self.engine_dir, self._explicit_engine_kind)
         if self.engine_kind == "sglang" and not getattr(self, "disable_hot_runtime", False):
             sr_patch = patch_sglang_source_for_hot_reload(self.engine_dir)
@@ -604,7 +612,21 @@ class EngineWorkspaceMixin:
             "launch": dict(self.launch_cfg),
         }
 
-    def resume_workspace_and_start(self, saved_launch: Dict[str, Any], saved_probe_ms: float = 0.0) -> Dict[str, Dict[str, Any]]:
+    def resume_workspace_and_start(self, saved_launch: Dict[str, Any], saved_probe_ms: float = 0.0,
+                                   *, expected_commit: str = "") -> Dict[str, Dict[str, Any]]:
+        self._validate_engine_workspace()
+        acc_snap = engine_file(self.engine_dir, "orsi_accepted_launch.json")
+        stage_snap = engine_file(self.engine_dir, "orsi_accepted_stage_overrides.json")
+        if expected_commit:
+            head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=self.engine_dir, text=True).strip()
+            dirty = subprocess.check_output(
+                ["git", "status", "--porcelain", "--untracked-files=no"], cwd=self.engine_dir,
+            )
+            foreign_snapshots = subprocess.check_output(
+                ["git", "ls-files", "--others", "--", acc_snap.name, stage_snap.name], cwd=self.engine_dir,
+            )
+            if not head.startswith(expected_commit) or dirty or foreign_snapshots:
+                raise WorkspaceIsolationError("Cannot resume: engine sources, index or snapshots differ from the accepted commit")
         self.engine_kind = detect_engine_kind(self.engine_dir, self._explicit_engine_kind)
         if self.engine_kind == "sglang" and not getattr(self, "disable_hot_runtime", False):
             sr_patch = patch_sglang_source_for_hot_reload(self.engine_dir)
@@ -627,11 +649,9 @@ class EngineWorkspaceMixin:
         observer = {k: self.launch_cfg[k] for k in ("worker_extension_cls", "profiler_config") if k in self.launch_cfg}
         if saved_launch:
             self.launch_cfg.update({k: v for k, v in saved_launch.items() if not str(k).startswith("_")})
-        acc_snap = self.engine_dir / "orsi_accepted_launch.json"
         if acc_snap.is_file():
             loaded_acc = json.loads(acc_snap.read_text(encoding="utf-8"))
             self.launch_cfg.update({k: v for k, v in loaded_acc.items() if not str(k).startswith("_")})
-        stage_snap = self.engine_dir / "orsi_accepted_stage_overrides.json"
         if stage_snap.is_file():
             st_obj = json.loads(stage_snap.read_text(encoding="utf-8"))
             self.prefill_overrides = dict(st_obj.get("prefill") or {})

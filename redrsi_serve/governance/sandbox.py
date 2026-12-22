@@ -764,6 +764,8 @@ def verify_role_write_acl_and_hygiene(
             )
 
         target_fp = (engine_dir / rel).resolve()
+        if target_fp != engine_dir.resolve() / rel:
+            return False, f"Edit #{idx+1}: cannot patch a symlink: {rel}", {}
         if not target_fp.is_file():
             return False, f"Edit #{idx+1}: target file does not exist in engine: {rel}", {}
         if not ed.search_code or not ed.replace_code:

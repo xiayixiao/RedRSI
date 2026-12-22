@@ -15,6 +15,7 @@ import urllib.error
 
 from redrsi_serve.board import FileEdit, PatchRequest, verify_role_write_acl_and_hygiene
 from redrsi_serve.investigator import InvestigationToolbox
+from redrsi_serve.source_control import WorkspaceIsolationError, engine_file, validate_git_repository
 
 
 def next_native_topology(engine, schema, error):
@@ -198,6 +199,7 @@ def initialize_with_recovery(engine, llm, board, max_repairs=8, resume_evidence=
     root = engine.run_dir / 'bootstrap'
     root.mkdir(parents=True, exist_ok=True)
     attempts = []
+    repaired_files = set()
     tried_fallback_keys = set()
     reused = None
     resume_dir = pathlib.Path(resume_evidence) if resume_evidence else None
@@ -226,17 +228,24 @@ def initialize_with_recovery(engine, llm, board, max_repairs=8, resume_evidence=
                 raise RuntimeError('Continuing matched prior startup investigation: ' + reused['error'])
             info = engine.setup_workspace_and_start()
             # A compatibility delta is a baseline preparation, never an optimization win.
-            if attempts:
-                subprocess.run(['git', 'add', '-u'], cwd=engine.engine_dir, check=True, capture_output=True)
-                dirty = subprocess.run(['git', 'diff', '--cached', '--quiet'], cwd=engine.engine_dir)
+            if repaired_files:
+                validate_git_repository(engine.engine_dir)
+                paths = sorted(repaired_files)
+                dirty = subprocess.run(['git', 'diff', '--quiet', 'HEAD', '--', *paths], cwd=engine.engine_dir)
                 if dirty.returncode == 1:
-                    subprocess.run(['git', 'commit', '-m', 'bootstrap: validated startup compatibility repairs'],
+                    subprocess.run(['git', 'commit', '--only', '-m', 'bootstrap: validated startup compatibility repairs', '--', *paths],
                                    cwd=engine.engine_dir, check=True, capture_output=True)
+                else:
+                    dirty.check_returncode()
+            if attempts:
                 info['commit'] = engine.current_git_head()
             (root / 'result.json').write_text(json.dumps({'status': 'ready', 'attempts': attempts,
                 'baseline_commit': info['commit'], 'scope': 'bring-up plus baseline; not end-task quality certification'}, indent=2))
             board.update_agent_status('agent_bootstrap', 'global_coordinator', 'bootstrap_complete', 'Reference service initialized; optimization team may start')
             return info
+        except WorkspaceIsolationError:
+            # A repository identity failure cannot be repaired with a model proposal.
+            raise
         except Exception as exc:
             engine.stop_server()
             if board.should_stop()[0]:
@@ -420,10 +429,11 @@ def initialize_with_recovery(engine, llm, board, max_repairs=8, resume_evidence=
                         raise ValueError(reason)
                     validate_bootstrap_preservation(req, engine.engine_dir, sources)
                     for relative, source in sources.items():
-                        path = engine.engine_dir / relative
+                        path = engine_file(engine.engine_dir, relative)
                         backup = adir / (relative.replace('/', '__') + '.before')
                         backup.write_bytes(path.read_bytes())
                         path.write_text(source)
+                        repaired_files.add(relative)
                     engine.initial_launch_overrides.update(req.launch_updates)
                     attempts[-1]['repair'] = proposal
                     (adir / 'applied.json').write_text(json.dumps({'request': proposal,

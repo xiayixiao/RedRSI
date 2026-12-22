@@ -70,7 +70,7 @@ from redrsi_serve.runtime.hardware import (
     detect_engine_kind,
     prefer_runtime_cuda_evidence,
 )
-from redrsi_serve.source_control import clone_independent
+from redrsi_serve.source_control import WorkspaceIsolationError, engine_file, validate_git_repository
 from redrsi_serve.workload_observation import observe_sglang_workers
 
 
@@ -288,15 +288,22 @@ class EngineHotSwapMixin:
 
     def apply_verify_and_commit_or_revert(self, req, candidate_sources, current_best_ms, min_gain_pct=0.35):
         if getattr(self, "disable_hot_runtime", False):
+            self._validate_engine_workspace()
             resolve_cold(req)
+        rollback_errors: List[str] = []
         self._phase_name = ""
         self._phase_times = {}
         self._eval_phase("prepare")
         try:
-            result = self._apply_verify_and_commit_or_revert(req, candidate_sources, current_best_ms, min_gain_pct)
+            result = self._apply_verify_and_commit_or_revert(
+                req, candidate_sources, current_best_ms, min_gain_pct, rollback_errors=rollback_errors,
+            )
         finally:
             self._eval_phase("")
         telemetry = result.setdefault("eval_telemetry", {})
+        if rollback_errors:
+            self._server_dirty = True
+            telemetry["rollback_error"] = " | ".join(rollback_errors)
         telemetry["declared_eval_tier"] = getattr(req, "declared_eval_tier", "") or ""
         telemetry["resolved_eval_tier"] = getattr(req, "resolved_eval_tier", "") or ""
         telemetry["phases_sec"] = {k: round(v, 4) for k, v in self._phase_times.items()}
@@ -310,6 +317,8 @@ class EngineHotSwapMixin:
         candidate_sources: Optional[Dict[str, str]],
         current_best_ms: float,
         min_gain_pct: float = 0.35,
+        *,
+        rollback_errors: List[str],
     ) -> Dict[str, Any]:
         """Transactional numerical screening and matched full-workload confirmation."""
         t0 = time.monotonic()
@@ -318,12 +327,8 @@ class EngineHotSwapMixin:
         orig_env = dict(self.env_overrides)
         orig_p_over = dict(self.prefill_overrides)
         orig_d_over = dict(self.decode_overrides)
-        orig_files_bytes: Dict[pathlib.Path, bytes] = {}
-        for rel_p in sources_map:
-            fp = (self.engine_dir / rel_p).resolve()
-            if fp.is_file():
-                orig_files_bytes[fp] = fp.read_bytes()
-        metadata_paths = [self.engine_dir/name for name in
+        orig_files_bytes = {rel: engine_file(self.engine_dir, rel).read_bytes() for rel in sources_map}
+        metadata_paths = [engine_file(self.engine_dir, name) for name in
                           ('orsi_accepted_launch.json','orsi_accepted_stage_overrides.json')]
         metadata_before = {p:p.read_bytes() if p.exists() else None for p in metadata_paths}
         previous_commit = self.current_git_head()
@@ -354,40 +359,56 @@ class EngineHotSwapMixin:
         else:
             apply_mode = "hot_sched"
 
+        @contextlib.contextmanager
+        def _restore_step(label: str):
+            # An unavailable worker, peer or individual file must not block other repairs.
+            try:
+                yield
+            except Exception as error:
+                rollback_errors.append(f"{label}: {type(error).__name__}: {str(error)[:200]}")
+
         def _rollback_all(mark_server_dirty: bool = False, revert_hook: bool = True) -> None:
-            self._eval_phase("rollback")
+            with _restore_step("publish rollback phase"):
+                self._eval_phase("rollback")
             if cold:
                 self._server_dirty = True
-                self.stop_server()
+                with _restore_step("stop_server"):
+                    self.stop_server()
+            self.launch_cfg = orig_launch
+            self.env_overrides = orig_env
+            self.prefill_overrides = orig_p_over
+            self.decode_overrides = orig_d_over
             if committed_candidate:
                 # Preserve the failed candidate for audit without promoting it
                 # on the accepted branch. CAS protects an externally moved HEAD.
-                ref='refs/orsi/rejected/'+re.sub(r'[^A-Za-z0-9_-]','_',req.req_id)
-                subprocess.run(['git','update-ref',ref,committed_candidate],cwd=self.engine_dir,check=True,capture_output=True)
-                subprocess.run(['git','update-ref','HEAD',previous_commit,committed_candidate],
-                               cwd=self.engine_dir,check=True,capture_output=True)
-                owned_paths=sorted(set(sources_map)|{p.name for p in metadata_paths})
-                subprocess.run(['git','reset','HEAD','--',*owned_paths],cwd=self.engine_dir,check=True,capture_output=True)
-            for fp, raw_b in orig_files_bytes.items():
-                fp.write_bytes(raw_b)
-            for fp, raw_b in metadata_before.items():
-                if raw_b is None:
-                    fp.unlink(missing_ok=True)
-                else:
-                    fp.write_bytes(raw_b)
+                with _restore_step("Git rollback"):
+                    validate_git_repository(self.engine_dir)
+                    ref='refs/orsi/rejected/'+re.sub(r'[^A-Za-z0-9_-]','_',req.req_id)
+                    subprocess.run(['git','update-ref',ref,committed_candidate],cwd=self.engine_dir,check=True,capture_output=True)
+                    subprocess.run(['git','update-ref','HEAD',previous_commit,committed_candidate],
+                                   cwd=self.engine_dir,check=True,capture_output=True)
+                    owned_paths=sorted(set(sources_map)|{p.name for p in metadata_paths})
+                    subprocess.run(['git','reset','HEAD','--',*owned_paths],cwd=self.engine_dir,check=True,capture_output=True)
+            for rel, raw_b in orig_files_bytes.items():
+                with _restore_step(rel):
+                    engine_file(self.engine_dir, rel).write_bytes(raw_b)
+            for path, raw_b in metadata_before.items():
+                with _restore_step(path.name):
+                    fp = engine_file(self.engine_dir, path.name)
+                    if raw_b is None:
+                        fp.unlink(missing_ok=True)
+                    else:
+                        fp.write_bytes(raw_b)
             if (self.decode_host or self.peer_hosts) and sources_map:
-                with contextlib.suppress(Exception):
+                with _restore_step("peer sync"):
                     self._sync_rel_paths_to_all_peers(self.engine_dir, list(sources_map.keys()))
-            self.launch_cfg = dict(orig_launch)
-            self.env_overrides = dict(orig_env)
-            self.prefill_overrides = dict(orig_p_over)
-            self.decode_overrides = dict(orig_d_over)
             if mark_server_dirty:
                 self._server_dirty = True
             elif revert_hook and self._has_hot_code_channel():
-                ok_rev, _ = self._send_hook_cmd({"action": "revert"}, timeout=120.0)
-                if not ok_rev:
-                    self._server_dirty = True
+                with _restore_step("worker revert"):
+                    ok_rev, _ = self._send_hook_cmd({"action": "revert"}, timeout=120.0)
+                    if not ok_rev:
+                        self._server_dirty = True
 
         prior_recovery_sec = 0.0
         try:
@@ -399,7 +420,7 @@ class EngineHotSwapMixin:
             self._eval_phase("apply_files_and_unit_test")
 
             for rel_p, new_src in sources_map.items():
-                (self.engine_dir / rel_p).resolve().write_text(new_src, encoding="utf-8")
+                engine_file(self.engine_dir, rel_p).write_text(new_src, encoding="utf-8")
             if (self.decode_host or self.peer_hosts) and sources_map:
                 self._sync_rel_paths_to_all_peers(self.engine_dir, list(sources_map.keys()))
 
@@ -509,7 +530,7 @@ class EngineHotSwapMixin:
                 if sources_map:
                     modules_list = [
                         {"module_name": self._file_to_module_name(rel_p), "new_source": new_src,
-                         "original_source": orig_files_bytes[(self.engine_dir / rel_p).resolve()].decode("utf-8")}
+                         "original_source": orig_files_bytes[rel_p].decode("utf-8")}
                         for rel_p, new_src in sources_map.items()
                     ]
                     ok_c, info_c = self._send_hook_cmd(
@@ -816,32 +837,33 @@ class EngineHotSwapMixin:
                             _resolve_engine_hook('_http_json', _http_json)(self.prefill_port, "/health", timeout=3.0, host="127.0.0.1")
                             _resolve_engine_hook('_http_json', _http_json)(self.decode_port, "/health", timeout=3.0, host=self.decode_host)
                         server_alive = True
-            rollback_error = ''
+            if isinstance(exc, WorkspaceIsolationError):
+                rollback_errors.append(str(exc))
+            _rollback_all(mark_server_dirty=(not server_alive or hot_commit_attempted), revert_hook=server_alive)
             try:
-                _rollback_all(mark_server_dirty=(not server_alive or hot_commit_attempted), revert_hook=server_alive)
-            except Exception as rollback_exc:
-                self._server_dirty = True
-                rollback_error = f'{type(rollback_exc).__name__}: {rollback_exc}'
+                diagnostics = self.failure_diagnostics()
+            except Exception as diagnostic_error:
+                diagnostics = {"error": str(diagnostic_error)[:200]}
             return {
                 "accepted": False,
                 "apply_mode": apply_mode,
                 "unit_test_passed": True,
                 "byte_exact_passed": False,
                 "gpu_eval_sec": round(time.monotonic() - t0, 2),
-                "reject_reason": f"Runtime exception ({'rollback incomplete' if rollback_error else 'rolled back'}): {str(exc)[:180]}",
-                "eval_telemetry": {"diagnostics": self.failure_diagnostics(), "rollback_error":rollback_error,
-                                   "recovery_required":self._server_dirty},
+                "reject_reason": f"Runtime exception ({'rollback incomplete' if rollback_errors else 'rolled back'}): {str(exc)[:180]}",
+                "eval_telemetry": {"diagnostics": diagnostics},
             }
 
     def _git_commit_accepted(self, req: PatchRequest, tok_s: float) -> str:
+        validate_git_repository(self.engine_dir)
         # The evaluator owns an isolated worktree. Never absorb bytecode,
         # compiler caches, logs, or somebody else's staged work into a win.
         staged = subprocess.run(['git','diff','--cached','--name-only'],cwd=self.engine_dir,
                                 capture_output=True,text=True,check=True)
         if staged.stdout.strip():
             raise RuntimeError('Refusing acceptance with pre-existing staged changes')
-        launch_snap = self.engine_dir / "orsi_accepted_launch.json"
-        stage_snap = self.engine_dir / "orsi_accepted_stage_overrides.json"
+        launch_snap = engine_file(self.engine_dir, "orsi_accepted_launch.json")
+        stage_snap = engine_file(self.engine_dir, "orsi_accepted_stage_overrides.json")
         snapshots=[launch_snap,stage_snap]
         before={p:p.read_bytes() if p.exists() else None for p in snapshots}
         paths=sorted({e.file_path for e in req.all_edits()}|{p.name for p in snapshots})
@@ -866,16 +888,24 @@ class EngineHotSwapMixin:
                 msg = f"[{req.role}] {req.target_scope} -> {tok_s:.1f} tok/s: {req.hypothesis[:72]}"
                 subprocess.run(['git','commit','-m',msg],cwd=self.engine_dir,capture_output=True,check=True)
             return self.current_git_head()
-        except Exception:
-            subprocess.run(['git','reset','HEAD','--',*paths],cwd=self.engine_dir,capture_output=True,check=True)
-            for path,content in before.items():
-                if content is None:path.unlink(missing_ok=True)
-                else:path.write_bytes(content)
+        except Exception as commit_error:
+            try:
+                validate_git_repository(self.engine_dir)
+                subprocess.run(['git','reset','HEAD','--',*paths],cwd=self.engine_dir,capture_output=True,check=True)
+                for path,content in before.items():
+                    snapshot = engine_file(self.engine_dir, path.name)
+                    if content is None:
+                        snapshot.unlink(missing_ok=True)
+                    else:
+                        snapshot.write_bytes(content)
+            except Exception as cleanup_error:
+                raise WorkspaceIsolationError(f"Failed to clean up rejected Git commit ({commit_error}): {cleanup_error}") from cleanup_error
             raise
 
     def current_git_head(self) -> str:
-        if not self.engine_dir.is_dir():
+        if not (self.engine_dir / ".git").is_dir():
             return ""
+        validate_git_repository(self.engine_dir)
         try:
             r = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=self.engine_dir, capture_output=True, text=True)
             return r.stdout.strip()

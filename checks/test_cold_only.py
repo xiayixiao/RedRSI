@@ -259,6 +259,141 @@ class ColdEvaluation(unittest.TestCase):
         self.assertEqual(e.start_or_restart_server.call_count, 3)
         self.assertEqual(e._run_golden_accuracy.call_count, 2)
 
+    def test_rollback_stop_error_restores_files_metadata_and_all_overrides(self):
+        self.mock_service()
+        e = self.engine
+        launch = e.engine_dir / "orsi_accepted_launch.json"
+        stages = e.engine_dir / "orsi_accepted_stage_overrides.json"
+        launch.write_bytes(b'{"max_num_seqs":32}\n')
+        self.req.launch_updates = {"max_num_seqs": 64}
+        self.req.env_updates = {"TRIAL_SETTING": "new"}
+        self.req.prefill_launch_updates = {"max_num_seqs": 64}
+        self.req.decode_launch_updates = {"max_num_seqs": 128}
+        e.env_overrides = {"TRIAL_SETTING": "old"}
+        e.prefill_overrides = {"max_num_seqs": 16}
+
+        def fail_boot():
+            self.assertEqual(self.layer.read_text(), self.changed)
+            self.assertEqual(e.launch_cfg["max_num_seqs"], 64)
+            launch.write_bytes(b"{}")
+            stages.write_bytes(b"{}")
+            raise RuntimeError("candidate failed to start")
+
+        e.start_or_restart_server.side_effect = fail_boot
+        e.stop_server.side_effect = [None, RuntimeError("failed to stop worker")]
+        result = e.apply_verify_and_commit_or_revert(self.req, {self.filename: self.changed}, 100)
+        self.assertFalse(result["accepted"])
+        self.assertIn("candidate failed to start", result["reject_reason"])
+        self.assertIn("failed to stop worker", result["eval_telemetry"]["rollback_error"])
+        self.assertTrue(result["eval_telemetry"]["recovery_required"])
+        self.assertEqual(self.layer.read_text(), self.original)
+        self.assertEqual(launch.read_bytes(), b'{"max_num_seqs":32}\n')
+        self.assertFalse(stages.exists())
+        self.assertEqual(e.launch_cfg, {"max_num_seqs": 32})
+        self.assertEqual(e.env_overrides, {"TRIAL_SETTING": "old"})
+        self.assertEqual(e.prefill_overrides, {"max_num_seqs": 16})
+        self.assertEqual(e.decode_overrides, {})
+        self.assertEqual(e.current_git_head(), self.base)
+        self.git("diff", "--cached", "--exit-code")
+
+    def test_partial_restore_failure_does_not_skip_other_files(self):
+        self.mock_service()
+        e = self.engine
+        other = self.layer.with_name("other.py")
+        other.write_bytes(b"value = 1\n")
+        e._run_golden_accuracy.return_value = False, "numerical mismatch", [], b""
+        e.stop_server.side_effect = [None, RuntimeError("stop failed")]
+        write = pathlib.Path.write_bytes
+
+        def fail_one(path, data):
+            if path == self.layer:
+                raise OSError("cannot restore layer")
+            return write(path, data)
+
+        with patch.object(pathlib.Path, "write_bytes", fail_one):
+            result = e.apply_verify_and_commit_or_revert(self.req, {
+                self.filename: self.changed, str(other.relative_to(e.engine_dir)): "value = 2\n",
+            }, 100)
+        self.assertIn("numerical mismatch", result["reject_reason"])
+        errors = result["eval_telemetry"]["rollback_error"]
+        self.assertIn("stop failed", errors)
+        self.assertIn("cannot restore layer", errors)
+        self.assertEqual(other.read_bytes(), b"value = 1\n")
+        self.assertEqual(e.stop_server.call_count, 2)
+
+    def test_incomplete_rollback_stops_dispatch_and_releases_queued_agents(self):
+        self.mock_service()
+        e = self.engine
+        scheduler = self.scheduler()
+        e.start_or_restart_server.side_effect = RuntimeError("boot failure")
+        e.stop_server.side_effect = [None, RuntimeError("shutdown failure")]
+        self.board.set_cli_schema({"max_num_seqs": {}})
+        followup = PatchRequest("next", "agent_schedule", "schedule", "launch", "second trial",
+                                launch_updates={"max_num_seqs": 64})
+        pending = [concurrent.futures.Future() for _ in range(2)]
+        for req, fut in zip([self.req, followup], pending):
+            scheduler._validate_on_cpu_and_enqueue(req, fut)
+            self.assertFalse(fut.done())
+        scheduler.start()
+        rec = pending[0].result(timeout=10)
+        self.assertFalse(rec.accepted)
+        self.assertIn("boot failure", rec.reject_reason)
+        self.assertIn("shutdown failure", rec.eval_telemetry["rollback_error"])
+        self.assertEqual(self.board.status, "stopped_error")
+        self.assertIn("shutdown failure", self.board.stop_reason)
+        self.assertTrue(pending[1].cancelled())
+        self.assertFalse(self.board.full_dict()["gpu_lock"]["locked"])
+        self.assertEqual(self.layer.read_text(), self.original)
+        e.start_or_restart_server.assert_called_once()
+
+    def test_failed_git_commit_and_shutdown_leave_accepted_checkout_intact(self):
+        self.mock_service()
+        e = self.engine
+        hook = e.engine_dir / ".git/hooks/pre-commit"
+        hook.write_text("#!/bin/sh\nexit 1\n")
+        hook.chmod(0o755)
+        e.stop_server.side_effect = [None, OSError("stop failed")]
+        result = e.apply_verify_and_commit_or_revert(self.req, {self.filename: self.changed}, 100)
+        self.assertFalse(result["accepted"])
+        self.assertIn("commit", result["reject_reason"])
+        self.assertIn("stop failed", result["eval_telemetry"]["rollback_error"])
+        self.assertEqual(self.layer.read_text(), self.original)
+        self.assertEqual(e.current_git_head(), self.base)
+        self.git("diff", "--cached", "--exit-code")
+        for snapshot in ("orsi_accepted_launch.json", "orsi_accepted_stage_overrides.json"):
+            self.assertFalse((e.engine_dir / snapshot).exists())
+
+    def test_normal_rejection_allows_next_trial_on_restored_sources(self):
+        self.mock_service()
+        e = self.engine
+        scheduler = self.scheduler()
+        self.board.set_cli_schema({"max_num_seqs": {}})
+        observed = []
+        e.start_or_restart_server.side_effect = lambda: observed.append(self.layer.read_text())
+        e._run_golden_accuracy.side_effect = [(False, "mismatch", [], b""), (True, "ok", [], b"")]
+        scheduler.start()
+        first = scheduler.submit(self.req).result(timeout=10)
+        self.assertFalse(first.accepted)
+        followup = PatchRequest("next", "agent_schedule", "schedule", "launch", "second trial",
+                                launch_updates={"max_num_seqs": 64})
+        second = scheduler.submit(followup).result(timeout=10)
+        self.assertTrue(second.accepted, second.reject_reason)
+        self.assertEqual(observed, [self.changed, self.original])
+        self.git("diff", "--exit-code", "HEAD", "--", self.filename)
+
+    def test_recovery_measurement_exception_requires_another_check(self):
+        self.mock_service()
+        e = self.engine
+        e._server_dirty = True
+        e.start_or_restart_server.side_effect = lambda: setattr(e, "_server_dirty", False)
+        e._run_golden_accuracy.side_effect = [TimeoutError("verification timeout"), (True, "ok", [], b"")]
+        with self.assertRaises(TimeoutError):
+            e.ensure_accepted_service()
+        self.assertTrue(e._server_dirty)
+        e.ensure_accepted_service()
+        self.assertFalse(e._server_dirty)
+        self.assertEqual(e._run_golden_accuracy.call_count, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

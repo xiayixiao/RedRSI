@@ -28,6 +28,10 @@ Agents rank proposals by expected inference gains on the full workload. Before d
 
 On resume, logs remain available for audit. Rejections from retired hot updates and short screens are excluded from deduplication, no-gain streaks, fleet pruning and agent context. The first migration rebuilds counters from the available board and `attempts.jsonl` records. Missing records cannot be recovered. The accepted engine revision and performance baseline carry over.
 
+Each run owns a standalone Git repository in `<run_dir>/engine`. Pass existing source through `--engine-src` and use a fresh output directory. On `--resume-dir`, the controller checks the recorded commit, Git index, tracked files and configuration snapshots. It leaves local changes intact and refuses to resume on a mismatch.
+
+If worker shutdown fails during rollback, the controller still attempts to restore source files and configuration. Any rollback error cancels queued candidates and ends the run with `stopped_error`. The controller attempts shutdown even with `--keep-server-alive`. See `attempts.jsonl` for the original rejection and `eval_telemetry.rollback_error`.
+
 Run `PYTHONPATH=. python3 -m unittest discover -s checks` for the cold evaluation regression suite.
 
 ---

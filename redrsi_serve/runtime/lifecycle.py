@@ -170,11 +170,14 @@ class EngineLifecycleMixin:
     def ensure_accepted_service(self):
         """Recover before diagnostics, including the frozen numerical gate."""
         if self._server_dirty:
-            self.start_or_restart_server()
-            ok, reason, *_ = self._run_golden_accuracy(record_reference=False)
-            if not ok:
+            try:
+                self.start_or_restart_server()
+                ok, reason, *_ = self._run_golden_accuracy(record_reference=False)
+                if not ok:
+                    raise RuntimeError('Accepted service recovery failed numerical gate: '+reason)
+            except Exception:
                 self._server_dirty = True
-                raise RuntimeError('Accepted service recovery failed numerical gate: '+reason)
+                raise
 
     def run_operator_probe(self, spec):
         if getattr(self, "disable_hot_runtime", False):

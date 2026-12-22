@@ -24,6 +24,7 @@ from redrsi_serve.board import (
     verify_role_write_acl_and_hygiene,
 )
 from redrsi_serve.engine import ResidentSGLangEngine
+from redrsi_serve.source_control import WorkspaceIsolationError
 
 
 def _resolve_acl_verifier():
@@ -730,6 +731,10 @@ class CentralGPUScheduler:
                         min_gain_pct=self.min_gain_pct,
                     )
                     tel = res.setdefault("eval_telemetry", {})
+                    if tel.get("rollback_error"):
+                        # Preserve this trial's verdict, but no queued candidate may use uncertain state.
+                        self.board.request_failure(f"Rollback incomplete for {req.req_id}: {tel['rollback_error']}")
+                        self.stop()
                     tel.update(queue_wait_sec=round(queue_wait_sec, 3), cpu_precheck_sec=round(item.cpu_precheck_sec, 3))
                     if res.get("accepted") and res.get("probe_ms"):
                         self.board.best_probe_ms = float(res["probe_ms"])
@@ -762,7 +767,7 @@ class CentralGPUScheduler:
                             f"role={rec.role} mode={rec.apply_mode} ({rec.gpu_eval_sec:.1f}s) | {short_rej}",
                             flush=True,
                         )
-                    if self.evolver is not None:
+                    if self.evolver is not None and not tel.get("rollback_error"):
                         try:
                             self.evolver.record_attempt_outcome(
                                 agent_id=req.agent_id,
@@ -802,6 +807,9 @@ class CentralGPUScheduler:
                     )
                 fut.set_result(rec)
             except Exception as exc:
+                if isinstance(exc, WorkspaceIsolationError):
+                    self.board.request_failure(str(exc))
+                    self.stop()
                 self.board.set_gpu_lock_state(locked=False, ready_queue_depth=self._ready_q.qsize())
                 rec = self.board.record_attempt(
                     req, accepted=False, apply_mode="runtime_error", reject_reason=f"Scheduler error: {exc}"
@@ -810,7 +818,7 @@ class CentralGPUScheduler:
                     fut.set_result(rec)
             finally:
                 self._completed_dispatch(item, dispatch_started, measured_eval_sec=measured_eval_s)
-                if self.evolver is not None and self.team_mgr_ref is not None and getattr(self.team_mgr_ref, "agent_mode", "parallel") == "parallel":
+                if not self._stop_ev.is_set() and self.evolver is not None and self.team_mgr_ref is not None and getattr(self.team_mgr_ref, "agent_mode", "parallel") == "parallel":
                     try:
                         self.evolver.autoscale_fleet(team_mgr=self.team_mgr_ref, board=self.board, scheduler=self)
                         self.board.workflow_evolution = self.evolver.summary_dict()

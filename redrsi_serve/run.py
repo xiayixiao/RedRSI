@@ -33,6 +33,7 @@ from redrsi_serve.scheduler_and_agents import (
     load_dotenv_if_present,
 )
 from redrsi_serve.skills_kb import RoleSkillsAndKnowledgeBase, compute_scenario_id
+from redrsi_serve.source_control import WorkspaceIsolationError, validate_engine_workspace
 from redrsi_serve.process_ownership import enable_child_subreaper, reap_zombie_children
 from redrsi_serve.workflow_evolution import WorkflowAndFleetEvolver
 
@@ -42,7 +43,7 @@ def _update_latest_symlink(run_dir: pathlib.Path) -> None:
         try:
             link_parent.mkdir(parents=True, exist_ok=True)
             link_p = link_parent / "latest"
-            if link_p.is_symlink() or link_p.exists():
+            if link_p.is_symlink():
                 link_p.unlink()
             link_p.symlink_to(run_dir)
         except OSError:
@@ -179,7 +180,7 @@ def _run_controller_foreground(args: argparse.Namespace, run_dir: pathlib.Path) 
 
     try:
         if restored:
-            cli_schema = engine.resume_workspace_and_start(board.current_launch)
+            cli_schema = engine.resume_workspace_and_start(board.current_launch, expected_commit=board.current_commit)
             board.current_launch = dict(engine.launch_cfg)
             board.best_probe_ms = 0.0
             board.set_environment_metadata(
@@ -193,6 +194,8 @@ def _run_controller_foreground(args: argparse.Namespace, run_dir: pathlib.Path) 
             if args.reference_pack:
                 try:
                     init_info = engine.setup_workspace_and_start()
+                except WorkspaceIsolationError:
+                    raise
                 except Exception as boot_exc:
                     print(f"[RedRSI-Serve] Initial launch failed ({boot_exc}); invoking autonomous bootstrap recovery...", flush=True)
                     init_info = initialize_with_recovery(engine, llm, board, resume_evidence=args.bootstrap_evidence)
@@ -279,7 +282,6 @@ def _run_controller_foreground(args: argparse.Namespace, run_dir: pathlib.Path) 
                     board.request_manual_stop(f"Reached max_minutes={active_budget_min}")
                     break
             time.sleep(2.0)
-        return 0
     except Exception as exc:
         board.request_failure(f"Controller failed; inspect retained evidence: {type(exc).__name__}: {exc}")
         raise
@@ -291,26 +293,33 @@ def _run_controller_foreground(args: argparse.Namespace, run_dir: pathlib.Path) 
         team_mgr.stop_all()
         scheduler.stop(wait=True)
         recovery_error = None
-        keep_service = args.keep_server_alive and sys.exc_info()[0] is None
+        keep_service = args.keep_server_alive and sys.exc_info()[0] is None and board.status != "stopped_error"
         if keep_service and engine._server_dirty and not engine._stop_requested.is_set():
             try:
                 engine.ensure_accepted_service()
             except Exception as exc:
                 recovery_error = exc
                 board.request_failure(f"Failed to restore accepted service: {exc}")
-        if not keep_service or engine._server_dirty or recovery_error is not None:
-            engine.stop_server()
-            reap_zombie_children()
-        if len(board.accepted_ledger) > 0:
-            try:
-                from redrsi_serve.deliverable import export_out_of_the_box_deliverable
-                export_out_of_the_box_deliverable(engine, board)
-            except Exception:
-                pass
-        board.finalize_shutdown()
-        owner_lock.close()
+        try:
+            if not keep_service or engine._server_dirty or recovery_error is not None:
+                engine.stop_server()
+                reap_zombie_children()
+            if board.accepted_ledger and board.status != "stopped_error":
+                try:
+                    from redrsi_serve.deliverable import export_out_of_the_box_deliverable
+                    export_out_of_the_box_deliverable(engine, board)
+                except Exception:
+                    pass
+        except Exception as exc:
+            if board.status != "stopped_error":
+                board.request_failure(f"Service shutdown failed: {exc}")
+            raise
+        finally:
+            owner_lock.close()
+            board.finalize_shutdown()
         if recovery_error is not None:
             raise recovery_error
+    return 1 if board.status == "stopped_error" else 0
 
 
 def _spawn_detached_web_server(run_dir: pathlib.Path, runs_root: pathlib.Path, port: int, lang: str = "en") -> Optional[int]:
@@ -400,6 +409,23 @@ def cmd_start(args: argparse.Namespace) -> int:
         run_dir = pathlib.Path(args.run_dir).resolve()
     else:
         run_dir = (base_runs / f"redrsi-{ts}").resolve()
+
+    # Validate before creating a board, replacing a 'latest' link or spawning a daemon.
+    engine_dir = run_dir / "engine"
+    try:
+        validate_engine_workspace(
+            run_dir, engine_dir, allow_uninitialized=not args.resume_dir,
+            source_engine_dir=None if args.engine_src in ("", "auto") else args.engine_src,
+        )
+        if args.resume_dir:
+            saved = json.loads((run_dir / "shared_board.json").read_text(encoding="utf-8"))
+            if not isinstance(saved, dict) or not saved.get("current_commit"):
+                raise WorkspaceIsolationError("Resume requires a board with an accepted engine commit")
+        elif (engine_dir / ".git").exists():
+            raise WorkspaceIsolationError("Existing engine checkout. Use --resume-dir for an experiment or --engine-src with a new run directory")
+    except (WorkspaceIsolationError, OSError, ValueError) as exc:
+        print(f"Unsafe experiment workspace: {exc}", file=sys.stderr)
+        return 2
 
     if args._internal_worker or args.foreground:
         return _run_controller_foreground(args, run_dir)
