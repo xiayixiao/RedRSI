@@ -534,6 +534,14 @@ class EngineLifecycleMixin:
         # scheduling budget before any inference/measurement. Never resize a
         # symmetric P2P allocation underneath an already-captured graph.
         boot_launch = dict(self.launch_cfg)
+        if cold and self.engine_kind == "vllm":
+            # vLLM's unset strategy enables automatic checkpoint prefetch on NFS.
+            # Apply the default only to the worker argv and only on supporting builds.
+            strategy = "safetensors_load_strategy"
+            spec = self._cli_schema_cache.get(strategy, {})
+            if ("lazy" in (spec.get("choices") or []) and not boot_launch.get(strategy)
+                    and not boot_launch.get("safetensors-load-strategy")):
+                boot_launch[strategy] = "lazy"
         if not cold and not self.decode_host and "weight_cache_mode" not in boot_launch:
             if self._ensure_weight_cache_daemon(boot_launch, env):
                 boot_launch["weight_cache_mode"] = "client"

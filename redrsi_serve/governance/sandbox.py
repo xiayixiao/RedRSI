@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from redrsi_serve.cold_runtime import PROTECTED_ENV, startup_flags
+from redrsi_serve.cold_runtime import resolve_cold
 
 import ast
 import fnmatch
@@ -310,8 +310,6 @@ def allowed_launch_keys_for_role(
             "dsa_topk_backend", "dsa_paged_mqa_logits_backend",
         )
         keys = sorted(k for k in fallback_pool if k not in blocked_keys and pat.search(k))
-    if role == "kernel_norm":
-        return [k for k in keys if k in HOT_RESIDENT_KEY_NAMES]
     if weight_resident_only:
         return [k for k in keys if k in HOT_RESIDENT_KEY_NAMES]
     return keys
@@ -616,19 +614,15 @@ def verify_role_write_acl_and_hygiene(
     if acl is None:
         return False, f"Unknown agent role: {req.role!r} (valid roles: {sorted(ROLE_WRITE_ACLS)})", {}
 
+    if cold_only_runtime:
+        weight_resident_only = False
+        resolve_cold(req)
+
     edits = req.all_edits()
     merged_launch_checks: Dict[str, Any] = {}
     for l_map in (req.launch_updates, req.prefill_launch_updates, req.decode_launch_updates):
         if l_map:
             merged_launch_checks.update(l_map)
-
-    if cold_only_runtime:
-        weight_resident_only = False
-        blocked = set(req.env_updates or {}) & PROTECTED_ENV
-        for updates in (req.launch_updates, req.prefill_launch_updates, req.decode_launch_updates):
-            blocked.update(startup_flags(updates or {}))
-        if blocked:
-            return False, f"Cold evaluation protects startup and cache settings {sorted(blocked)}", {}
 
     if engine_internal_only and not startup and (merged_launch_checks or req.env_updates):
         return (

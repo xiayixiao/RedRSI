@@ -24,6 +24,10 @@ This branch runs **cold evaluations only** (`cold_only`) in parallel, serial and
 
 Hot updates, in-place graph recapture, resident weights, explicit prefetch, shared compilation caches, FastProbe and MatchedWave are paused. Native startup graph capture remains available. The OS page cache is left intact. Hot-swap figures, logs and speedups below describe earlier experiments. The compatibility flag `--allow-cold-restart` has no effect. Omit `--weight-resident-only` and nonzero `--resident-prefill-capacity`. Start a new run to avoid mixing historical and cold-only baselines.
 
+Agents rank proposals by expected inference gains on the full workload. Before deduplication and access checks, the controller strips fast-start, weight-residency and shared compiler-cache settings from proposals while retaining other source and configuration changes. An empty proposal does not enter the device queue. Legacy tier declarations do not affect evaluation.
+
+On resume, logs remain available for audit. Rejections from retired hot updates and short screens are excluded from deduplication, no-gain streaks, fleet pruning and agent context. The first migration rebuilds counters from the available board and `attempts.jsonl` records. Missing records cannot be recovered. The accepted engine revision and performance baseline carry over.
+
 Run `PYTHONPATH=. python3 -m unittest discover -s checks` for the cold evaluation regression suite.
 
 ---

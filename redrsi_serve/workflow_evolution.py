@@ -9,7 +9,7 @@ Implements closed-loop system + workflow co-evolution strictly within each scena
 2. Online Workflow Self-Evolution & Experience Iteration:
    - Adaptive execution mode selection (`turbo_fused` single-pass Analyze+Implement vs `precision_split` wide-AST mode)
      driven by live GPU queue starvation (`no_ready_streak_sec`) and per-agent failure taxonomy.
-   - Instant cross-agent Dead-Symbol Blacklist (`rebound_call_counts == 0` -> 0ms CPU preflight block).
+   - Historical hook diagnostics stay separate from cold-run decisions.
    - Post-commit bottleneck shift & synergy lesson distillation persisted to `workflow_evolution_state.json`.
 """
 
@@ -22,6 +22,8 @@ import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
+from redrsi_serve.board import rejection_affects_decisions
+from redrsi_serve.cold_runtime import legacy_screen_failure
 
 READONLY_SPAWN_PATTERNS: Tuple[str, ...] = (
     "do not edit",
@@ -53,6 +55,7 @@ class WorkflowAndFleetEvolver:
 
         self.generation: int = 1
         self.dead_symbols: Dict[str, str] = {}  # symbol_tag -> reason
+        self._legacy_dead_symbols: set[str] = set()
         self.evolved_guardrails: List[str] = []
         self.synergy_clues: List[str] = []
         self.agent_stats: Dict[str, Dict[str, Any]] = {}
@@ -165,11 +168,12 @@ class WorkflowAndFleetEvolver:
         }
 
     def check_dead_symbol_preflight(self, edits: List[Any]) -> Optional[str]:
-        """0ms CPU block if EVERY edited `module:symbol` was already proven to have 0 runtime calls."""
+        """Replay the legacy diagnostic for offline callers. Cold workflows never use this gate."""
         if not edits:
             return None
         with self._lock:
-            if not self.dead_symbols:
+            symbols = self.dead_symbols.keys() | self._legacy_dead_symbols
+            if not symbols:
                 return None
             matched: List[str] = []
             for e in edits:
@@ -180,9 +184,9 @@ class WorkflowAndFleetEvolver:
                 mod_short = pathlib.Path(fp).stem
                 key1 = f"{mod_short}:{sym}"
                 key2 = f"{fp}::{sym}"
-                if key1 in self.dead_symbols:
+                if key1 in symbols:
                     matched.append(key1)
-                elif key2 in self.dead_symbols:
+                elif key2 in symbols:
                     matched.append(key2)
                 else:
                     return None
@@ -202,6 +206,8 @@ class WorkflowAndFleetEvolver:
             self._persist_unlocked()
 
     def record_preflight_block(self, agent_id: str, role: str, error_text: str) -> None:
+        if legacy_screen_failure("precheck_reject", error_text):
+            return
         with self._lock:
             st = self.agent_stats.setdefault(agent_id, {"role": role})
             st["preflight_blocks"] = int(st.get("preflight_blocks") or 0) + 1
@@ -235,9 +241,18 @@ class WorkflowAndFleetEvolver:
         eval_telemetry: Optional[Dict[str, Any]],
         current_commit: str,
         stage_waterfall: Optional[Dict[str, Any]] = None,
+        apply_mode: str = "",
     ) -> None:
         tel = eval_telemetry or {}
+        mode = apply_mode or tel.get("apply_mode") or ""
         with self._lock:
+            if not accepted and not rejection_affects_decisions(mode, reject_reason):
+                # Retain the old offline diagnostic without publishing a ban, changing
+                # the generation, or charging a failure to the active specialist.
+                counts = tel.get("rebound_call_counts")
+                if not mode and isinstance(counts, dict) and counts and all(v == 0 for v in counts.values()):
+                    self._legacy_dead_symbols.update(counts)
+                return
             st = self.agent_stats.setdefault(agent_id, {"role": role})
             st["consecutive_preflight_blocks"] = 0
             if int(st.get("precision_rounds_left") or 0) > 0:
@@ -267,11 +282,7 @@ class WorkflowAndFleetEvolver:
                     {"agent_id": agent_id, "role": role, "speedup_pct": speedup_pct, "commit": current_commit},
                 )
             else:
-                is_transient = any(
-                    k in (reject_reason or "")
-                    for k in ("Cold-restart rate gate", "Duplicate patch", "No effective runtime change")
-                )
-                if not is_transient:
+                if "No effective runtime change" not in (reject_reason or ""):
                     st["consecutive_rejects"] = int(st.get("consecutive_rejects") or 0) + 1
 
                 # Harvest 0-call dead symbols so NO agent repeats them!
@@ -290,13 +301,6 @@ class WorkflowAndFleetEvolver:
                             msg = f"Blacklisted dead symbol(s) {added} (0 runtime/capture calls) across all agents."
                             self.evolved_guardrails.append(f"Dead-Branch Ban: Never edit {added} (verified 0 runtime calls).")
                             self._record_event_unlocked("dead_symbol_blacklisted", msg, {"symbols": added, "agent_id": agent_id})
-
-                if "Hot module deletion/replacement" in (reject_reason or "") or "Hot code swap failed" in (reject_reason or ""):
-                    rule = "Hot-Swap Rule: Keep existing top-level class/function definitions intact; add helpers or mutate methods in-place."
-                    if rule not in self.evolved_guardrails:
-                        self.evolved_guardrails.append(rule)
-                        self.generation += 1
-                        self._record_event_unlocked("hot_swap_guardrail_added", rule, {"agent_id": agent_id})
 
             self._persist_unlocked()
 

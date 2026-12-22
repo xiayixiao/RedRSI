@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from redrsi_serve.cold_runtime import legacy_screen_failure
-
 import ast
 import json
 import pathlib
@@ -16,7 +14,9 @@ from redrsi_serve.board import (
     ROLE_WRITE_ACLS,
     _glob_matches,
     is_foreign_or_unused_file,
+    rejection_affects_decisions,
 )
+from redrsi_serve.cold_runtime import clean_launch
 from redrsi_serve.investigator import TaskNotesManager
 
 
@@ -300,7 +300,7 @@ def summarize_board_breakers_and_ortho(
     file_fail_counts: Dict[str, int] = {}
     for r in rej_list:
         reason = str(r.get("reject_reason") or "")
-        if legacy_screen_failure(r.get("apply_mode"), reason) or "Duplicate patch" in reason:
+        if not rejection_affects_decisions(str(r.get("apply_mode") or ""), reason):
             continue
         scope = str(r.get("target_scope") or "")
         if scope.startswith("launch::"):
@@ -343,12 +343,17 @@ def launch_implementation_from_investigation(decision, acl):
                       "prefill_launch_updates", "decode_launch_updates"}
     if set(proposal) - allowed_fields:
         return None
+    proposal = dict(proposal)
     known = set(acl.get("valid_launch_flags_schema") or {}) & set(acl.get("allowed_launch_keys") or [])
     keys = set()
     for name in ("launch_overrides", "prefill_launch_updates", "decode_launch_updates"):
         values = proposal.get(name, {})
         if not isinstance(values, dict):
             return None
+        if values:
+            values = dict(values)
+            clean_launch(values)
+            proposal[name] = values
         if name != "launch_overrides" and values and not acl.get("supports_1p1d_stage_launch_updates"):
             return None
         keys.update(values)

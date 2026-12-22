@@ -7,7 +7,7 @@ backward compatibility.
 
 from __future__ import annotations
 
-from redrsi_serve.cold_runtime import resolve_cold
+from redrsi_serve.cold_runtime import resolve_cold, retired_advice
 
 import ast
 import concurrent.futures
@@ -22,7 +22,6 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 from redrsi_serve.ast_digest import build_target_digest
 from redrsi_serve.board import (
     FROZEN_CORE_PATTERNS,
-    HOT_RESIDENT_KEY_NAMES,
     IMMUTABLE_LAUNCH_KEYS,
     ROLE_WRITE_ACLS,
     AttemptRecord,
@@ -32,6 +31,7 @@ from redrsi_serve.board import (
     SharedOptimizationBoard,
     _glob_matches,
     is_foreign_or_unused_file,
+    rejection_affects_decisions,
     verify_role_write_acl_and_hygiene,
 )
 from redrsi_serve.fast_screen import validate_topology_memory_coupling
@@ -56,6 +56,52 @@ from redrsi_serve.orchestration.workflow_helpers import (
 )
 from redrsi_serve.stagnation_doctor import run_stagnation_doctor as run_deepseek_stagnation_doctor
 
+
+_EVALUATION_RULE = (
+    "The controller uses cold_restart for every candidate. Fresh workers initialize the model and load weights. "
+    "Optimize inference on the full workload under the frozen numerical and SLO constraints. "
+    "Startup time is outside the scored inference window."
+)
+
+
+def _runtime_evidence(context: Dict[str, Any]) -> Dict[str, Any]:
+    """Keep the measured configuration, worker inspection and queue state in the model context."""
+    runtime = dict(context)
+    runtime.pop("observed_cold_start_sec", None)
+    runtime.pop("resident_buffer_rows", None)
+    capabilities = dict(runtime.get("execution_capabilities") or {})
+    capabilities.pop("hot_update", None)
+    capabilities.pop("graph_recapture", None)
+    if "workers" in capabilities:
+        workers = []
+        for item in capabilities["workers"]:
+            worker = dict(item)
+            worker["capabilities"] = {k: v for k, v in (item.get("capabilities") or {}).items()
+                                      if k not in {"hot_update", "graph_recapture"}}
+            workers.append(worker)
+        capabilities["workers"] = workers
+    runtime["execution_capabilities"] = capabilities
+    return runtime
+
+
+def _measurement_evidence(telemetry: Dict[str, Any]) -> Dict[str, Any]:
+    """Separate accuracy, workload results and diagnostics from historical evaluator telemetry."""
+    return {key: value for key, value in telemetry.items()
+            if key.startswith("full_") or key in {
+                "accuracy_check", "measurement_scope", "best_full_ms", "worker_observation", "diagnostics",
+                "native_preflight", "rollback_error", "recovery_required",
+            }}
+
+
+def _attempt_evidence(row: Dict[str, Any]) -> Dict[str, Any]:
+    """An accepted change and its measurements remain useful after its evaluation method retires."""
+    evidence = {k: v for k, v in row.items() if k not in {"apply_mode", "gpu_eval_sec", "rebound_call_counts"}}
+    for key in ("hypothesis", "target_scope", "reject_reason"):
+        if retired_advice(evidence.get(key)):
+            evidence.pop(key, None)
+    if "eval_telemetry" in row:
+        evidence["eval_telemetry"] = _measurement_evidence(row["eval_telemetry"] or {})
+    return evidence
 
 
 class ParallelNestedWorkflowRunner:
@@ -199,8 +245,8 @@ class ParallelNestedWorkflowRunner:
             if not (str(k) in cur_env and cur_env.get(str(k)) == str(v))
         }
 
-        p_launch = imp_out.get("prefill_launch_updates") if isinstance(imp_out.get("prefill_launch_updates"), dict) else {}
-        d_launch = imp_out.get("decode_launch_updates") if isinstance(imp_out.get("decode_launch_updates"), dict) else {}
+        p_launch = dict(imp_out["prefill_launch_updates"]) if isinstance(imp_out.get("prefill_launch_updates"), dict) else {}
+        d_launch = dict(imp_out["decode_launch_updates"]) if isinstance(imp_out.get("decode_launch_updates"), dict) else {}
 
         parsed_edits: List[FileEdit] = []
         raw_blocks = imp_out.get("search_replace_blocks") or imp_out.get("edits") or []
@@ -237,18 +283,6 @@ class ParallelNestedWorkflowRunner:
 
         summary = str(imp_out.get("summary") or imp_out.get("hypothesis") or "").strip() or "Workflow candidate optimization"
         target_scope = str(imp_out.get("target_scope") or "").strip()
-        if not target_scope:
-            if parsed_edits:
-                e0 = parsed_edits[0]
-                more = f"+{len(parsed_edits)-1}more" if len(parsed_edits) > 1 else ""
-                target_scope = f"{e0.file_path}::{e0.symbol_name or 'edit'}{more}"
-            elif launch_updates or p_launch or d_launch:
-                ks = sorted(set(launch_updates) | set(p_launch) | set(d_launch))
-                target_scope = "launch::" + "+".join(ks)
-            elif env_updates:
-                target_scope = "env::" + "+".join(sorted(env_updates))
-            elif cuda_ext_obj:
-                target_scope = f"native_ext::{cuda_ext_obj.ext_name}"
 
         test_code = str(imp_out.get("test_content") or imp_out.get("unit_test_code") or "")
         eval_mode = str(imp_out.get("eval_mode") or imp_out.get("declared_eval_tier") or "cold_restart").strip()
@@ -267,6 +301,19 @@ class ParallelNestedWorkflowRunner:
             unit_test_code=test_code,
             declared_eval_tier=eval_mode,
         )
+        resolve_cold(req)
+        if not req.target_scope:
+            if parsed_edits:
+                e0 = parsed_edits[0]
+                more = f"+{len(parsed_edits)-1}more" if len(parsed_edits) > 1 else ""
+                req.target_scope = f"{e0.file_path}::{e0.symbol_name or 'edit'}{more}"
+            elif launch_updates or p_launch or d_launch:
+                ks = sorted(set(launch_updates) | set(p_launch) | set(d_launch))
+                req.target_scope = "launch::" + "+".join(ks)
+            elif env_updates:
+                req.target_scope = "env::" + "+".join(sorted(env_updates))
+            elif cuda_ext_obj:
+                req.target_scope = f"native_ext::{cuda_ext_obj.ext_name}"
         return req, fleet_notes
 
     def _call_llm(
@@ -299,7 +346,6 @@ class ParallelNestedWorkflowRunner:
         ortho_info: Dict[str, Any],
     ) -> Tuple[bool, str]:
         """Run all fast 0-GPU workflow preflight gates (returns `(ok, detailed_error_for_self_repair)`)."""
-        resolve_cold(req)
         ok_acl, acl_err, cand_sources = verify_role_write_acl_and_hygiene(
             req,
             self.engine_dir,
@@ -462,12 +508,13 @@ class ParallelNestedWorkflowRunner:
                     "source_window_per_item": 6500,
                     "source_window_total": 20000,
                     "impl_temperature": 0.25,
-                    "dead_symbols": [],
                     "evolved_guardrails": [],
                     "synergy_clues": [],
                 }
             )
-            acl_info = snap.get("your_allowed_acl") or {}
+            acl_info = {k: v for k, v in (snap.get("your_allowed_acl") or {}).items()
+                        if k not in {"hot_resident_launch_keys", "cold_restart_launch_keys"}}
+            runtime = _runtime_evidence(snap.get("runtime_context") or {})
             runtime_overview = {
                 "agent_id": self.agent_id,
                 "role": self.role,
@@ -475,7 +522,6 @@ class ParallelNestedWorkflowRunner:
                 "workflow_self_evolution": {
                     "generation": wf_cfg["generation"],
                     "execution_mode": wf_cfg["execution_mode"],
-                    "banned_dead_symbols": wf_cfg["dead_symbols"],
                     "evolved_guardrails": wf_cfg["evolved_guardrails"],
                     "synergy_clues": wf_cfg["synergy_clues"],
                 },
@@ -495,31 +541,37 @@ class ParallelNestedWorkflowRunner:
                 "workload_vs_launch_diagnostics": wl_diags,
                 "orthogonal_exploration": ortho_info,
                 "current_launch": snap.get("current_launch"),
-                "runtime_context": snap.get("runtime_context"),
+                "runtime_context": runtime,
                 "current_env": dict(getattr(eng, "env_overrides", None) or {}),
                 "seed_candidate_files_in_your_scope": seed_files,
                 "premounted_hot_source_windows": premounted_hot_sources,
                 "engine_internal_only": bool(self.board.engine_internal_only),
-                "your_allowed_acl": {
-                    "engine_internal_only": bool(self.board.engine_internal_only),
-                    "allowed_launch_keys": acl_info.get("allowed_launch_keys"),
-                    "hot_resident_launch_keys": acl_info.get("hot_resident_launch_keys"),
-                    "supports_1p1d_stage_launch_updates": acl_info.get("supports_1p1d_stage_launch_updates"),
-                    "allowed_file_globs": acl_info.get("allowed_file_globs"),
-                    "valid_launch_flags_schema": acl_info.get("valid_launch_flags_schema"),
-                },
+                "your_allowed_acl": acl_info,
                 "in_flight_claims_by_peers": snap.get("in_flight_claims"),
-                "accepted_optimizations": (snap.get("accepted_optimizations") or [])[-8:],
-                "harmful_and_tested_ledger": (snap.get("rejected_blacklist") or [])[-18:],
+                "accepted_optimizations": [
+                    _attempt_evidence(row) for row in (snap.get("accepted_optimizations") or [])[-8:]
+                ],
+                "harmful_and_tested_ledger": [
+                    _attempt_evidence(row) for row in (snap.get("rejected_blacklist") or [])[-18:]
+                ],
                 "last_round_feedback": self.last_feedback,
             }
             if self.doctor_directive:
                 runtime_overview["doctor_breakthrough_directive"] = self.doctor_directive
-            if self.role == "global_coordinator":
-                runtime_overview["fleet_health_summary"] = snap.get("fleet_health_summary")
+            can_manage_fleet = (self.role == "global_coordinator" and self.agent_mode == "parallel"
+                                and not getattr(self.team_mgr, "static_workflow_lock", False))
+            if can_manage_fleet:
+                runtime_overview["fleet_mission"] = (
+                    "Inspect fleet_health_summary, stage_waterfall and hotspots. Use fleet_actions to spawn "
+                    "specialists for measured bottlenecks or remove inapplicable or unproductive specialists. "
+                    "Count completed GPU evaluations. Removing a duplicate requires at least 3 evaluations "
+                    "without acceptance. A sole applicable specialist requires at least 8."
+                )
+                runtime_overview["fleet_health_summary"] = [
+                    {k: v for k, v in row.items() if k != "dead_path_hits"}
+                    for row in (snap.get("fleet_health_summary") or [])
+                ]
                 runtime_overview["available_specialist_roles"] = snap.get("available_specialist_roles")
-
-
 
             toolbox = InvestigationToolbox(
                 engine_dir=self.engine_dir,
@@ -528,7 +580,7 @@ class ParallelNestedWorkflowRunner:
                     "stage_waterfall": snap.get("stage_waterfall"),
                     "hotspots": snap.get("hotspots"),
                     "profile_status":snap.get("profile_status"),
-                    "runtime_context":snap.get("runtime_context"),
+                    "runtime_context": runtime,
                     "workload_observation":snap.get("workload_observation"),
                     "profiler_verified_python_hotpaths": snap.get("profiler_verified_python_hotpaths"),
                     "valid_launch_flags_schema": acl_info.get("valid_launch_flags_schema"),
@@ -562,6 +614,7 @@ class ParallelNestedWorkflowRunner:
                 )
                 inv_user = (
                     f"## Specialist Role `{self.role}` Investigation Context\n"
+                    f"{_EVALUATION_RULE}\n"
                     f"```json\n{json.dumps(step_ctx, ensure_ascii=False, indent=2)}\n```\n\n"
                     "Use read-only tools (`read_file_range`, `search_codebase`, `inspect_runtime_state`, `check_python_syntax`) "
                     "to inspect real engine files in your scope (`seed_candidate_files_in_your_scope` / `allowed_file_globs`) "
@@ -606,7 +659,7 @@ class ParallelNestedWorkflowRunner:
             warns_txt = "\n".join(f"  - {w}" for w in self.policy.get("boundary_warnings", []))
             coord_analyze_extra = (
                 "\n- 作为 `global_coordinator`，请同时评估 `fleet_health_summary`：若某高占比瓶颈领域需要增援或某副本连续 >=3 次真实 GPU 评测仍 0 收益，请在 `fleet_actions` 给出动态扩缩容动作（严禁派发只读不改代码的 worker）！"
-                if self.role == "global_coordinator"
+                if can_manage_fleet
                 else ""
             )
             stage_1p1d_hint = (
@@ -616,11 +669,12 @@ class ParallelNestedWorkflowRunner:
             )
             coord_imp_hint = (
                 '- Optional `"fleet_actions": [{"op": "spawn", "role": "...", "mission": "..."}, {"op": "remove", "agent_id": "...", "reason": "..."}]`.\n'
-                if self.role == "global_coordinator"
+                if can_manage_fleet
                 else ""
             )
             imp_sys = (
                 f"You are RedRSI-Serve Specialist `{self.agent_id}` (role=`{self.role}`) executing Workflow Step 3/6: Implement. "
+                f"{_EVALUATION_RULE} "
                 "Output a single executable JSON object only."
             )
 
@@ -661,19 +715,18 @@ class ParallelNestedWorkflowRunner:
                 fused_user = (
                     f"{scenario_ctx + chr(10) + chr(10) if scenario_ctx else ''}"
                     f"## Coarse-to-Fine & Evolved Guardrails (Gen {wf_cfg['generation']})\n{rules_txt}\n{warns_txt}{coord_analyze_extra}\n\n"
-                    "Every candidate starts new workers, loads weights and runs a complete workload. Use cold_restart.\n"
                     f"## Investigation Decision\n```json\n{json.dumps(dec_obj, ensure_ascii=False, indent=2)}\n```\n\n"
                     f"## Shared Persistent Task Notes\n{self.task_notes.render_markdown(max_items=6)}\n\n"
                     f"## Runtime & Profiler Context\n```json\n{json.dumps(slim_overview, ensure_ascii=False, indent=2)}\n```\n\n"
                     f"## Exact Verbatim Current Source Windows (HEAD `{snap.get('current_commit')}` — copy `search` character-for-character!)\n"
                     f"```json\n{json.dumps(editable_sources, ensure_ascii=False, indent=2)}\n```\n\n"
-                    "Synthesize ONE highest-ROI lossless optimization strictly inside `your_allowed_acl` (avoid `in_flight_claims_by_peers`, "
-                    "`harmful_and_tested_ledger`, and `banned_dead_symbols`) and emit the executable patch directly:\n"
+                    "Synthesize ONE evidence-backed lossless optimization inside `your_allowed_acl`. Respect "
+                    "`in_flight_claims_by_peers` and avoid repeating the same failed patch under unchanged conditions.\n"
                     "- Put delta launch flags in `launch_overrides` (only keys from `allowed_launch_keys`), delta env vars in `env_overrides`, "
                     "and exact verbatim source edits in `search_replace_blocks` (`[{\"file\": \"...\", \"symbol\": \"...\", \"search\": \"...\", \"replace\": \"...\"}]`).\n"
                     f"{stage_1p1d_hint}{coord_imp_hint}"
                     "Output strictly one JSON object:\n"
-                    '{"summary": "...", "mechanism": "...", "target_scope": "...", "eval_mode": "cold_restart", "launch_overrides": {}, "env_overrides": {}, '
+                    '{"summary": "...", "mechanism": "...", "target_scope": "...", "launch_overrides": {}, "env_overrides": {}, '
                     '"prefill_launch_updates": {}, "decode_launch_updates": {}, "search_replace_blocks": [], "test_content": ""}'
                 )
                 imp_out, dt_i, tps_i = self._call_llm(
@@ -702,6 +755,7 @@ class ParallelNestedWorkflowRunner:
                 )
                 analyze_sys = (
                     f"You are RedRSI-Serve Specialist `{self.agent_id}` (role=`{self.role}`) executing Workflow Step 2/6: Analyze. "
+                    f"{_EVALUATION_RULE} "
                     "Output a single JSON object."
                 )
                 slim_overview = {k: v for k, v in runtime_overview.items() if k != "premounted_hot_source_windows"}
@@ -713,11 +767,11 @@ class ParallelNestedWorkflowRunner:
                     f"```json\n{json.dumps({'decision': inv_report.get('decision'), 'steps_trace': inv_report.get('steps_trace')}, ensure_ascii=False, indent=2)}\n```\n\n"
                     f"## Runtime & Profiler Context\n"
                     f"```json\n{json.dumps(slim_overview, ensure_ascii=False, indent=2)}\n```\n\n"
-                    "Select ONE highest-ROI lossless optimization strictly inside `your_allowed_acl` (not claimed in `in_flight_claims_by_peers` "
-                    "and not in `harmful_and_tested_ledger`). Output JSON:\n"
+                    "Select ONE evidence-backed lossless optimization inside `your_allowed_acl`. Respect "
+                    "`in_flight_claims_by_peers` and avoid repeating the same failed patch under unchanged conditions. Output JSON:\n"
                     '{"summary": "一句话清晰假设与预期收益机制", "target_scope": "file.py::symbol or launch::key", '
-                    '"inspect_targets": [{"file": "path/in/your/acl.py", "symbol": "ClassOrFunc"}], '
-                    '"fleet_actions": []}'
+                    '"inspect_targets": [{"file": "path/in/your/acl.py", "symbol": "ClassOrFunc"}]'
+                    + (', "fleet_actions": []}' if can_manage_fleet else '}')
                 )
                 analyze_out, dt_a, tps_a = self._call_llm(
                     analyze_sys, analyze_user, temperature=0.25, timeout=210.0, max_tokens=3584, reasoning_effort="medium"
@@ -756,7 +810,6 @@ class ParallelNestedWorkflowRunner:
                 )
                 imp_user = (
                     f"## Step 2 Analyze Decision\n```json\n{json.dumps(analyze_out, ensure_ascii=False, indent=2)}\n```\n\n"
-                    "Every candidate starts new workers, loads weights and runs a complete workload. Use cold_restart.\n"
                     f"## Shared Persistent Task Notes\n{self.task_notes.render_markdown(max_items=8)}\n\n"
                     f"## Your Role ACL & Exact Valid Launch Flags Schema\n"
                     f"```json\n{json.dumps(acl_info, ensure_ascii=False, indent=2)}\n```\n\n"
@@ -772,7 +825,7 @@ class ParallelNestedWorkflowRunner:
                     "and exact verbatim source edits in `search_replace_blocks` (`[{\"file\": \"...\", \"symbol\": \"...\", \"search\": \"...\", \"replace\": \"...\"}]`).\n"
                     f"{stage_1p1d_hint}{coord_imp_hint}"
                     "Output strictly one JSON object:\n"
-                    '{"summary": "...", "mechanism": "...", "target_scope": "...", "eval_mode": "cold_restart", "launch_overrides": {}, "env_overrides": {}, '
+                    '{"summary": "...", "mechanism": "...", "target_scope": "...", "launch_overrides": {}, "env_overrides": {}, '
                     '"prefill_launch_updates": {}, "decode_launch_updates": {}, "search_replace_blocks": [], "test_content": ""}'
                 )
                 imp_out, dt_i, tps_i = self._call_llm(
@@ -855,8 +908,8 @@ class ParallelNestedWorkflowRunner:
                     f"你的角色 `{self.role}` 合法启动参数 `allowed_launch_keys`: {json.dumps(acl_info.get('allowed_launch_keys') or [], ensure_ascii=False)}\n"
                     f"你的角色合法文件范围 `allowed_file_globs`: {json.dumps(acl_info.get('allowed_file_globs') or [], ensure_ascii=False)}\n"
                     f"当前 `accepted_launch`: {json.dumps(snap.get('current_launch') or {}, ensure_ascii=False)}\n\n"
-                    "请立即同轮在线修正该问题（必须明确声明匹配的 `\"eval_mode\": \"cold_restart\"`；若为重复/越权/非法枚举则更换尚未测试过的合法高价值优化点；若为 `search` 未逐字匹配则严格复制上方给出的真实逐字源码片段），直接输出修正后的严格 JSON 对象：\n"
-                    '{"summary": "...", "mechanism": "...", "target_scope": "...", "eval_mode": "cold_restart", "launch_overrides": {}, "env_overrides": {}, '
+                    "请在本轮修正该问题。若候选重复、越权或枚举值非法，请提出有证据支持的合法改动。若 `search` 未逐字匹配，请复制上方的真实源码片段。只输出修正后的 JSON 对象。\n"
+                    '{"summary": "...", "mechanism": "...", "target_scope": "...", "launch_overrides": {}, "env_overrides": {}, '
                     '"prefill_launch_updates": {}, "decode_launch_updates": {}, "search_replace_blocks": [], "test_content": ""}'
                 )
                 imp_out, dt_i, tps_i = self._call_llm(
@@ -909,12 +962,10 @@ class ParallelNestedWorkflowRunner:
             # =================================================================
             # STEP 6/6: DECIDE & PERSIST SHARED TASK NOTES
             # =================================================================
-            tel_str = json.dumps(rec.eval_telemetry, ensure_ascii=False) if rec.eval_telemetry else "{}"
+            tel_str = json.dumps(_measurement_evidence(rec.eval_telemetry or {}), ensure_ascii=False)
             fleet_str = f" | Fleet autoscaling: {fleet_notes}" if fleet_notes else ""
-            is_transient_rej = (not rec.accepted) and any(
-                t in rec.reject_reason
-                for t in ("Cold-restart rate gate", "Connection refused", "timed out", "unrecognized arguments: ----")
-            )
+            is_transient_rej = not rec.accepted and not rejection_affects_decisions(
+                rec.apply_mode, rec.reject_reason)
 
             if rec.accepted:
                 self.consecutive_gpu_non_adopt = 0
@@ -924,7 +975,7 @@ class ParallelNestedWorkflowRunner:
                     round_num=rec.seq_id,
                     outcome_class="CANDIDATE_ADOPTED",
                     hypothesis=f"[{self.role}] `{rec.target_scope}`: {rec.hypothesis}",
-                    result_summary=f"{rec.after_tok_s} tok/s ({rec.speedup_pct:+.2f}%, mode={rec.apply_mode}, commit={rec.git_commit})",
+                    result_summary=f"{rec.after_tok_s} tok/s ({rec.speedup_pct:+.2f}%, commit={rec.git_commit})",
                 )
                 if self.skills_kb is not None:
                     self.skills_kb.record_accepted_experience(
@@ -954,7 +1005,7 @@ class ParallelNestedWorkflowRunner:
                         round_num=rec.seq_id,
                         outcome_class="CANDIDATE_REJECTED",
                         hypothesis=f"[{self.role}] `{rec.target_scope}`: {rec.hypothesis}",
-                        result_summary=f"{rec.reject_reason[:180]} | call_counts={(rec.eval_telemetry or {}).get('rebound_call_counts')}",
+                        result_summary=rec.reject_reason[:180],
                     )
                     if self.skills_kb is not None:
                         self.skills_kb.record_negative_experience(

@@ -269,6 +269,8 @@ class CentralGPUScheduler:
 
     def submit(self, req: PatchRequest) -> concurrent.futures.Future[AttemptRecord]:
         fut: concurrent.futures.Future[AttemptRecord] = concurrent.futures.Future()
+        if getattr(self.engine, "disable_hot_runtime", False):
+            resolve_cold(req)
         fp = req.normalized_fingerprint()
         with self._seq_lock:
             if self._stop_ev.is_set():
@@ -410,6 +412,9 @@ class CentralGPUScheduler:
             fut.set_result(rec)
             return
 
+        cold_only_rt = bool(getattr(self.engine, "disable_hot_runtime", False))
+        if cold_only_rt:
+            resolve_cold(req)
         dup_info = self.board.check_duplicate(req)
         if dup_info:
             rec = self.board.record_attempt(
@@ -425,7 +430,6 @@ class CentralGPUScheduler:
             return
 
         is_direct_mode = getattr(self.team_mgr_ref, "agent_mode", "parallel") == "direct"
-        cold_only_rt = bool(getattr(self.engine, "disable_hot_runtime", False))
         ok, err_reason, cand_sources = _resolve_acl_verifier()(
             req,
             self.engine.engine_dir,
@@ -456,7 +460,6 @@ class CentralGPUScheduler:
         )
         hot_channel_ready = not cold_only_rt and bool(getattr(self.engine, "_hook_supported", False) or getattr(self.engine, "_vllm_control_enabled", False))
         if cold_only_rt:
-            resolve_cold(req)
             is_cold = True
         elif hasattr(self.engine, "requires_structural_reload"):
             cls_res = classify_engine_modification(
@@ -766,6 +769,7 @@ class CentralGPUScheduler:
                                 role=req.role,
                                 target_scope=req.target_scope,
                                 accepted=rec.accepted,
+                                apply_mode=rec.apply_mode,
                                 speedup_pct=rec.speedup_pct,
                                 after_tok_s=rec.after_tok_s,
                                 reject_reason=rec.reject_reason,

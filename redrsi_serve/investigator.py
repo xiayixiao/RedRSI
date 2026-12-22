@@ -3,16 +3,15 @@
 Implements Section II.1 & III.1 of the RedRSI-Serve Next-Gen Architecture:
 - **Strict Agent vs Platform Boundary**:
   The Agent investigates autonomously (reading source ranges, searching call chains,
-  inspecting live runtime config/metrics/waterfall, running 0-GPU AST checks, and
-  requesting short micro-probes), while the **Platform Harness** retains 100% authority
+  inspecting live runtime config/metrics/waterfall and running 0-GPU AST checks),
+  while the **Platform Harness** retains 100% authority
   over GPU allocation, frozen benchmark execution, formal acceptance, and hard git rollback.
 - **Elastic Investigation Budget**:
   - Soft initial budget: `5 steps / 45.0s`
   - Justified extension: `+5 steps / +45.0s` per valid `extend_budget(reason)` up to
     hard ceiling `15 steps / 180.0s`
   - Auto-terminates immediately on `2` consecutive zero-new-information steps
-  - Supports explicit `INSUFFICIENT_EVIDENCE` output when a targeted probe is needed
-    before committing to a patch.
+  - Supports explicit `INSUFFICIENT_EVIDENCE` output when evidence cannot justify a patch.
 - **Pluggable Backends**:
   - `NativeReActInvestigator` (default, zero external CLI dependency)
   - `ExternalCLIInvestigator` (optional `codex` / `claude` CLI read-only adapter)
@@ -33,6 +32,8 @@ import shutil
 import subprocess
 import time
 from typing import Any, Callable, Dict, List, Optional, Protocol, Sequence, Tuple
+
+from redrsi_serve.cold_runtime import legacy_rejection_index, retired_advice
 
 
 SOFT_BUDGET_STEPS = 5
@@ -65,6 +66,7 @@ class TaskNotesManager:
         self.json_path = self.run_root / "task_notes.json"
         self.md_path = self.run_root / "TASK_NOTES.md"
         self._data = self._load()
+        self._legacy_rounds, _ = legacy_rejection_index(self.run_root)
 
     def _load(self) -> Dict[str, Any]:
         if self.json_path.is_file():
@@ -129,12 +131,26 @@ class TaskNotesManager:
             self._save()
 
     def to_dict(self) -> Dict[str, Any]:
-        return dict(self._data)
+        """Decision view only. Keep the original JSON journal intact for audit."""
+        view = dict(self._data)
+        # An adopted change is still part of the accepted engine. Drop just its old mode tag.
+        facts = (re.sub(r", mode=hot_\w+", "", fact) for fact in self._data.get("confirmed_facts", []))
+        view["confirmed_facts"] = [fact for fact in facts if not retired_advice(fact)]
+        view["open_clues"] = [clue for clue in self._data.get("open_clues", []) if not retired_advice(clue)]
+        for field in ("falsified_hypotheses", "round_journal"):
+            view[field] = [
+                item for item in self._data.get(field, [])
+                if item.get("round") not in self._legacy_rounds
+                and not retired_advice(item.get("hypothesis"))
+                and not retired_advice(item.get("reason") or item.get("result"))
+            ]
+        return view
 
     def render_markdown(self, max_items: int = 12) -> str:
+        current = self.to_dict()
         lines = ["# RedRSI-Serve Persistent Task Notes", ""]
         lines.append("## 1. Confirmed Runtime & Code Facts")
-        facts = self._data.get("confirmed_facts") or []
+        facts = current["confirmed_facts"]
         if facts:
             for f in facts[-max_items:]:
                 lines.append(f"- {f}")
@@ -142,7 +158,7 @@ class TaskNotesManager:
             lines.append("- *(None recorded yet)*")
         lines.append("")
         lines.append("## 2. Falsified Hypotheses (Do Not Repeat Under Same Preconditions)")
-        falsified = self._data.get("falsified_hypotheses") or []
+        falsified = current["falsified_hypotheses"]
         if falsified:
             for item in falsified[-max_items:]:
                 lines.append(f"- **[R{item.get('round', '?')}]** {item.get('hypothesis')} — *Why failed*: {item.get('reason')}")
@@ -150,7 +166,7 @@ class TaskNotesManager:
             lines.append("- *(None recorded yet)*")
         lines.append("")
         lines.append("## 3. Active Open Clues to Verify")
-        clues = self._data.get("open_clues") or []
+        clues = current["open_clues"]
         if clues:
             for c in clues[:max_items]:
                 lines.append(f"- [ ] {c}")
@@ -175,7 +191,6 @@ class InvestigationToolbox:
         "inspect_runtime_state",
         "check_python_syntax",
         "request_micro_probe",
-        "extend_budget",
     )
     TOOL_ARGUMENTS = {
         "read_file_range": {"path":"engine-relative file (aliases file/file_path)","start_line":1,"end_line":120},
@@ -198,6 +213,14 @@ class InvestigationToolbox:
         self.runtime_snapshot = dict(runtime_snapshot or {})
         self.micro_probe_fn = micro_probe_fn
         self.diagnostic_files = dict(diagnostic_files or {})
+
+    def available_tools(self) -> Dict[str, Dict[str, Any]]:
+        """Describe only tools wired into this investigation. Budget extension is an action."""
+        return {
+            name: self.TOOL_ARGUMENTS[name] for name in self.ALLOWED_TOOLS
+            if (name != "request_micro_probe" or self.micro_probe_fn is not None)
+            and (name != "read_diagnostic" or self.diagnostic_files)
+        }
 
     def _safe_resolve(self, rel_path: str) -> pathlib.Path:
         clean = pathlib.Path((rel_path or "").strip())
@@ -368,6 +391,7 @@ class NativeReActInvestigator:
         usage_total = {"input_tokens": 0, "output_tokens": 0, "cached_input_tokens": 0}
         stop_reason = "completed"
         final_decision: Optional[Dict[str, Any]] = None
+        available_tools = toolbox.available_tools()
 
         step_idx = 0
         while step_idx < allowed_steps:
@@ -388,10 +412,8 @@ class NativeReActInvestigator:
                     "allowed_sec": round(allowed_sec, 1),
                     "hard_cap_sec": round(budget.hard_sec, 1),
                 },
-                "allowed_tools": [name for name in toolbox.ALLOWED_TOOLS
-                                  if toolbox.micro_probe_fn or name != "request_micro_probe"],
-                "tool_arguments": {k: v for k, v in toolbox.TOOL_ARGUMENTS.items()
-                                   if toolbox.micro_probe_fn or k != "request_micro_probe"},
+                "allowed_tools": list(available_tools),
+                "tool_arguments": available_tools,
                 "task_notes_md": task_notes.render_markdown(max_items=8),
                 "prior_steps": steps_trace[-6:],
                 "runtime_overview": context,
@@ -489,7 +511,6 @@ class NativeReActInvestigator:
             final_decision = {
                 "action": "insufficient_evidence",
                 "reason": f"Investigation stopped ({stop_reason}) after {len(steps_trace)} steps without conclusive candidate",
-                "required_probe": "collect_request_trace_waterfall",
             }
 
         if isinstance(final_decision.get("open_clues"), list):

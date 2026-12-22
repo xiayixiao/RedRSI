@@ -16,6 +16,8 @@ import threading
 import time
 from typing import Any, Dict, List, Tuple
 
+from redrsi_serve.cold_runtime import EVALUATION_MODE, legacy_rejection_index, retired_advice
+
 
 def compute_scenario_id(
     engine_kind: str,
@@ -42,6 +44,7 @@ class RoleSkillsAndKnowledgeBase:
         self.scenario_id = scenario_id or "local_run"
         self.enable_external_skills = enable_external_skills
         self.run_kb_file = run_dir / "scenario_experience.jsonl"
+        _, self._legacy_rejections = legacy_rejection_index(run_dir)
         self._lock = threading.Lock()
 
     def build_role_context(self, role: str, model_name: str = "") -> Tuple[str, List[str], int]:
@@ -73,7 +76,11 @@ class RoleSkillsAndKnowledgeBase:
             if kind == "negative_boundary" and e_role and e_role != role:
                 continue
             summary = str(entry.get("summary") or "").strip()
-            if not summary:
+            if not summary or retired_advice(summary):
+                continue
+            if (kind == "negative_boundary" and entry.get("evaluation_mode") != EVALUATION_MODE
+                    and (e_role, entry.get("target_scope"), summary.partition(" rejected: ")[2])
+                    in self._legacy_rejections):
                 continue
             tag = f"+{float(gain):.2f}% ADOPTED" if (gain is not None and float(gain) > 0) else "NEGATIVE_BOUNDARY"
             bullets.append(f"- [{tag}] {summary[:220]}")
@@ -103,6 +110,7 @@ class RoleSkillsAndKnowledgeBase:
             "ts": round(time.time(), 2),
             "scenario_id": self.scenario_id,
             "kind": "adopted_recipe",
+            "evaluation_mode": EVALUATION_MODE,
             "role": role,
             "model_name": model_name,
             "target_scope": target_scope,
@@ -127,6 +135,7 @@ class RoleSkillsAndKnowledgeBase:
             "ts": round(time.time(), 2),
             "scenario_id": self.scenario_id,
             "kind": "negative_boundary",
+            "evaluation_mode": EVALUATION_MODE,
             "role": role,
             "model_name": model_name,
             "target_scope": target_scope,

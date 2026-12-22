@@ -10,14 +10,13 @@ from typing import Any, Dict, List, Optional
 
 from redrsi_serve.board import (
     FROZEN_CORE_PATTERNS,
-    HOT_RESIDENT_KEY_NAMES,
     ROLE_WRITE_ACLS,
     SharedOptimizationBoard,
     allowed_launch_keys_for_role,
 )
-from redrsi_serve.nested_workflow import ParallelNestedWorkflowRunner, ThreadSafeTaskNotes
 from redrsi_serve.orchestration.llm_client import OpenAICompatibleLLMClient
 from redrsi_serve.orchestration.scheduler import CentralGPUScheduler
+from redrsi_serve.orchestration.workflow_helpers import ThreadSafeTaskNotes
 from redrsi_serve.skills_kb import RoleSkillsAndKnowledgeBase
 
 
@@ -100,12 +99,7 @@ AGENT_TEAM_SPECS: List[Dict[str, Any]] = [
         "agent_id": "agent_global_coordinator",
         "role": "global_coordinator",
         "mission": (
-            "Dual-Role Global Meta-Coordinator & Cross-Stack Safety Net:\n"
-            "1) DYNAMIC FLEET AUTOSCALING (`fleet_actions`): Inspect `fleet_health_summary`, `stage_waterfall`, and `hotspots` "
-            "every turn. Remove (`\"op\": \"remove\"`) specialists that are inapplicable to the topology (e.g. `pd_kv_transport` "
-            "on single-node) or have >=3 consecutive failed attempts (`0%` win rate / repeated dead-path hits), and spawn "
-            "(`\"op\": \"spawn\"`) extra targeted specialists on the highest-share Profiler bottleneck roles!\n"
-            "2) FULL-STACK CROSS-BOUNDARY OPTIMIZATION: You hold full write access across ALL engine layers (`edits` + "
+            "Global Meta-Coordinator: Coordinate cross-layer changes within `your_allowed_acl` (`edits` + "
             "`launch_updates` + `prefill_launch_updates` + `decode_launch_updates` + `cuda_extension`). Deliver cross-layer "
             "co-designed optimizations that single-layer specialists cannot express alone!"
         ),
@@ -174,16 +168,16 @@ def build_system_prompt_for_role(
             f"4. OPTIONAL CPU-PRECOMPILED NATIVE EXTENSION (`cuda_extension`):\n"
             f"   - When precompiled C++/CUDA ops dominate `hotspots` or Python/Triton cannot express a fusion cleanly, provide `\"cuda_extension\": {{\"ext_name\": \"orsi_custom_op\", \"cuda_source\": \"...\", \"cpp_source\": \"...\"}}` "
             f"using {ext_desc} with `PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)`.\n"
-            f"   - The scheduler compiles it on CPU in the background (`0s` accelerator stall) and places the compiled `.so` on `PYTHONPATH` for your Python `\"edits\"` to `import`."
+            f"   - The scheduler compiles it on CPU and places the compiled `.so` on `PYTHONPATH` for your Python `\"edits\"` to `import`."
         )
 
     if role == "global_coordinator":
         rules.append(
             f"{len(rules)+1}. GLOBAL DYNAMIC FLEET AUTOSCALING (`fleet_actions`):\n"
-            "   - Review `fleet_health_summary` every turn (active fleet bounds: min 3, max 10 specialists):\n"
+            "   - Review `fleet_health_summary` every turn and respect the configured fleet bounds.\n"
             "   - Use `runtime_context.gpu_queue.scheduler` to distinguish an empty ready queue from CPU prechecks or a long active validation. If ready work is repeatedly absent and LLM capacity is available, add an orthogonal specialist; when the queue already has several ready candidates, prioritize useful evidence and avoid redundant proposals. A queued request is not a failed agent.\n"
             "   - Pending/retry_pending profiling means hotspots describe an earlier accepted head. Use new measurement results immediately, but do not claim those old hotspots profile the latest change.\n"
-            "     • `{\"op\": \"remove\", \"agent_id\": \"...\", \"reason\": \"...\"}`: Remove specialists that are inapplicable to this topology (e.g. `pd_kv_transport` when `is_disaggregated_1p1d=false`) or have `submissions >= 3` with `accepts == 0` (`win_rate_pct == 0.0`) or `dead_path_hits >= 2`.\n"
+            "     • `{\"op\": \"remove\", \"agent_id\": \"...\", \"reason\": \"...\"}`: Assess applicability to the topology and actual GPU evaluations. Removal of an unproductive replica requires 3 evaluations without acceptance, or 8 for a sole applicable specialist.\n"
             "     • `{\"op\": \"spawn\", \"role\": \"<role_from_available_specialist_roles>\", \"agent_id\": \"agent_<role>_extra\", \"mission\": \"focused sub-mission on top hotspot\", \"priority_files\": [\"...\"]}`: Spawn extra parallel workers targeting the highest-share unoptimized bottlenecks in `hotspots` / `profiler_verified_python_hotpaths`.\n"
             "   - Simultaneously submit your own cross-layer fallback patch (`edits` / `launch_updates` / `prefill_launch_updates` / `decode_launch_updates`) spanning multiple subsystems when needed!"
         )
@@ -192,7 +186,7 @@ def build_system_prompt_for_role(
         f"{len(rules)+1}. FIRST-PRINCIPLES EXECUTION DISCIPLINE:\n"
         "   - Each cold restart reruns model initialization and weight loading. Preserve the numerical contract.\n"
         "   - Static Graph Trap: Inside graphed `nn.Module.forward` paths (CUDA Graph / ACLGraph), Python `if` branches run ONLY ONCE at capture (`0` times on replay). Optimize real device kernels/HBM traffic or host code outside static graphs.\n"
-        "   - Kanban Coordination: Check `in_flight_claims`, `accepted_optimizations`, and `rejected_blacklist`; never repeat a rejected idea or claim another agent's `target_scope`. Keep `<think>` concise (<500 words)."
+        "   - Kanban Coordination: Check `in_flight_claims`, `accepted_optimizations`, and `rejected_blacklist`. Avoid an identical failed patch under unchanged conditions and respect another agent's claimed `target_scope`."
     )
 
     rules_block = "\n".join(rules)
@@ -254,6 +248,9 @@ class DeepSeekAgentWorker:
         evolver: Optional[Any] = None,
         agent_mode: str = "parallel",
     ) -> None:
+        # nested_workflow imports workflow_helpers through this package, which also exports the team.
+        from redrsi_serve.nested_workflow import ParallelNestedWorkflowRunner
+
         self.agent_id = str(spec["agent_id"])
         self.role = str(spec["role"])
         self.mission = str(spec["mission"])
@@ -451,7 +448,7 @@ class AgentTeamManager:
         is_1p1d = "1P1D" in self.board.topology_summary
         n_experts = int(((self.board.model_introspection or {}).get("arch_summary") or {}).get("n_routed_experts") or 0)
         has_arch = bool(((self.board.model_introspection or {}).get("arch_summary") or {}).get("architectures"))
-        live_ag = (self.board.agent_live or {}).get(target_id) or {}
+        live_ag = next((ag for ag in self.board.full_dict()["agents"] if ag["agent_id"] == target_id), {})
         gpu_evals = int(live_ag.get("gpu_evals") or 0)
         with self._lock:
             w = self.workers.get(target_id)
