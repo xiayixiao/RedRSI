@@ -112,6 +112,29 @@ def validate_launch_command(argv):
         raise ValueError(f"Cold evaluation disallows launch options {sorted(blocked)}")
 
 
+def cold_evaluation_costs(mode, gpu_eval_sec, telemetry):
+    """Only compare elapsed times from evaluations without a legacy fast path."""
+    if mode not in {"structural_reload", "cold_restart"}:
+        return {}
+    telemetry = telemetry or {}
+    phases = telemetry.get("phases_sec") or {}
+    if (not isinstance(phases, dict) or "probe_ms" in telemetry or "wave_ms" in telemetry
+            or any(p in phases for p in ("hot_apply", "fast_probe", "matched_wave_screen", "wave_untimed_warmup"))):
+        return {}
+    costs = {k: telemetry[k] for k in ("queue_wait_sec", "cpu_precheck_sec") if k in telemetry}
+    if gpu_eval_sec:
+        costs["gpu_eval_sec"] = gpu_eval_sec
+    if phases:
+        costs["phases_sec"] = {
+            k: v for k, v in phases.items() if k in {
+                "prepare", "stop_previous_generation", "apply_files_and_unit_test",
+                "recover_accepted_service", "cold_restart", "accuracy", "full_workload_warmup",
+                "full_benchmark", "commit", "rollback",
+            }
+        }
+    return costs
+
+
 def legacy_screen_failure(mode, reason):
     """Keep retired screens and derivative rejections out of cold decision memory."""
     if mode in {"hot_code", "hot_sched", "hot_cuda_cpp", "hot_graph", "hot_fast", "probe_reject"}:

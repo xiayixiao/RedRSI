@@ -24,6 +24,20 @@ from redrsi_serve.skills_kb import RoleSkillsAndKnowledgeBase
 # Full-Coverage Dynamic Infra-RSI Agent Team (8 Domain Specialists + 1 Global Meta-Coordinator)
 # ---------------------------------------------------------------------------
 
+_CROSS_LAYER_MISSION = (
+    "FULL-STACK CROSS-BOUNDARY OPTIMIZATION: Coordinate changes across engine layers within `your_allowed_acl` "
+    "(`edits` + `launch_updates` + `prefill_launch_updates` + `decode_launch_updates` + `cuda_extension`). "
+    "Deliver cross-layer co-designed optimizations that single-layer specialists cannot express alone!"
+)
+_DYNAMIC_COORDINATOR_MISSION = (
+    "Dual-Role Global Meta-Coordinator & Cross-Stack Safety Net:\n"
+    "1) DYNAMIC FLEET AUTOSCALING (`fleet_actions`): Inspect `fleet_health_summary`, `stage_waterfall`, and `hotspots` "
+    "every turn. Remove (`\"op\": \"remove\"`) specialists that are inapplicable to the topology (e.g. `pd_kv_transport` "
+    "on single-node) or have >=3 consecutive failed GPU evaluations with zero accepts (>=8 for a sole applicable "
+    "specialist), and spawn (`\"op\": \"spawn\"`) extra targeted specialists on the highest-share Profiler bottleneck roles!\n"
+    "2) " + _CROSS_LAYER_MISSION
+)
+
 AGENT_TEAM_SPECS: List[Dict[str, Any]] = [
     {
         "agent_id": "agent_schedule",
@@ -98,11 +112,7 @@ AGENT_TEAM_SPECS: List[Dict[str, Any]] = [
     {
         "agent_id": "agent_global_coordinator",
         "role": "global_coordinator",
-        "mission": (
-            "Global Meta-Coordinator: Coordinate cross-layer changes within `your_allowed_acl` (`edits` + "
-            "`launch_updates` + `prefill_launch_updates` + `decode_launch_updates` + `cuda_extension`). Deliver cross-layer "
-            "co-designed optimizations that single-layer specialists cannot express alone!"
-        ),
+        "mission": _DYNAMIC_COORDINATOR_MISSION,
     },
 ]
 
@@ -168,7 +178,7 @@ def build_system_prompt_for_role(
             f"4. OPTIONAL CPU-PRECOMPILED NATIVE EXTENSION (`cuda_extension`):\n"
             f"   - When precompiled C++/CUDA ops dominate `hotspots` or Python/Triton cannot express a fusion cleanly, provide `\"cuda_extension\": {{\"ext_name\": \"orsi_custom_op\", \"cuda_source\": \"...\", \"cpp_source\": \"...\"}}` "
             f"using {ext_desc} with `PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)`.\n"
-            f"   - The scheduler compiles it on CPU and places the compiled `.so` on `PYTHONPATH` for your Python `\"edits\"` to `import`."
+            f"   - The scheduler compiles it on CPU in the background and places the compiled `.so` on `PYTHONPATH` for your Python `\"edits\"` to `import`."
         )
 
     if role == "global_coordinator":
@@ -186,7 +196,7 @@ def build_system_prompt_for_role(
         f"{len(rules)+1}. FIRST-PRINCIPLES EXECUTION DISCIPLINE:\n"
         "   - Each cold restart reruns model initialization and weight loading. Preserve the numerical contract.\n"
         "   - Static Graph Trap: Inside graphed `nn.Module.forward` paths (CUDA Graph / ACLGraph), Python `if` branches run ONLY ONCE at capture (`0` times on replay). Optimize real device kernels/HBM traffic or host code outside static graphs.\n"
-        "   - Kanban Coordination: Check `in_flight_claims`, `accepted_optimizations`, and `rejected_blacklist`. Avoid an identical failed patch under unchanged conditions and respect another agent's claimed `target_scope`."
+        "   - Kanban Coordination: Check `in_flight_claims`, `accepted_optimizations`, and `rejected_blacklist`. Never repeat a rejected idea or claim another agent's `target_scope`."
     )
 
     rules_block = "\n".join(rules)
@@ -254,6 +264,11 @@ class DeepSeekAgentWorker:
         self.agent_id = str(spec["agent_id"])
         self.role = str(spec["role"])
         self.mission = str(spec["mission"])
+        # Keep custom serial/direct missions intact. Only dynamic teams can change membership.
+        if self.mission == _DYNAMIC_COORDINATOR_MISSION and (
+            agent_mode != "parallel" or getattr(team_mgr, "static_workflow_lock", False)
+        ):
+            self.mission = _CROSS_LAYER_MISSION
         self.explicit_files: List[str] = list(spec.get("priority_files") or [])
         self.llm = llm
         self.scheduler = scheduler

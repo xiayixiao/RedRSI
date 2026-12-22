@@ -126,10 +126,11 @@ def load_universal_workflow_policy(repo_root: pathlib.Path) -> Dict[str, Any]:
         except Exception:
             pass
     return {
-        "policy_version": "v11.0-universal-nested",
+        "policy_version": "cold-roi-fallback",
         "coarse_to_fine_rules": [
+            "Rank hypotheses by measured bottleneck and expected benefit per total decision, queue, apply/recovery and evaluation time.",
             "Inspect workload_vs_launch_diagnostics and stage_waterfall first.",
-            "Never repeat rejected launch_overrides, env_overrides, or patches in harmful_and_tested_ledger.",
+            "Avoid exact repeated proposals under unchanged conditions. A failure rules out its measured configuration, not an entire knob, source file or optimization family.",
             "Ground every edit in real Profiler hotspots and verbatim source inspected via read_file_range / INSPECT_SOURCE.",
         ],
         "coupled_parameter_guards": [],

@@ -9,9 +9,9 @@ This file is the machine-readable operating interface for coding agents (**Claud
 
 ## Cold-only evaluation (Track A)
 
-This branch supports only `cold_only` for live optimization. Parallel agents can explore concurrently, share findings and adjust the specialist team. The scheduler evaluates ready candidates one at a time in FIFO order.
+This branch supports only `cold_only` for live optimization. Parallel agents can explore concurrently, share findings and adjust the specialist team. The scheduler evaluates one candidate at a time using observed service time and a 60-second aging threshold. Cold candidates share a cost estimate, so ties follow ready order.
 
-- Rank proposals by expected inference gains on the full workload. Never reject a proposal because it requires a restart or cannot be hot-swapped.
+- Rank proposals by measured bottlenecks and expected full-workload gains per unit of exploration time (highest ROI). Include decision, queue, application, recovery and evaluation time. Startup and warmup count toward the search budget. Never reject or deprioritize a candidate solely because it requires a restart.
 - After preflight and applicable unit tests pass, start fresh workers and reload the model weights. Verify numerical accuracy against the frozen reference, run one untimed full-workload warmup, then measure the full workload. Exclude startup and warmup time from the score.
 - Keep hot updates, in-place graph recapture, weight residency, explicit prefetch, cross-process compiler cache reuse, FastProbe and MatchedWave disabled. Native graph capture during worker startup remains available.
 

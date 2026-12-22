@@ -25,6 +25,7 @@ from redrsi_serve.cold_runtime import EVALUATION_MODE
 from redrsi_serve.bootstrap import initialize_with_recovery
 from redrsi_serve.engine import ResidentSGLangEngine, _resolve_serving_python
 from redrsi_serve.gui import append_control_command, main as gui_main, resolve_board_file
+from redrsi_serve.orchestration.workflow_helpers import load_universal_workflow_policy
 from redrsi_serve.scheduler_and_agents import (
     AGENT_TEAM_SPECS,
     AgentTeamManager,
@@ -239,8 +240,10 @@ def _run_controller_foreground(args: argparse.Namespace, run_dir: pathlib.Path) 
         if getattr(args, "bootstrap_only", False):
             print(f"[RedRSI-Serve] Bootstrap-only mode finished cleanly -> {run_dir / 'reference_pack.json'}", flush=True)
             return 0
+        policy = {} if is_bare_direct else load_universal_workflow_policy(repo_root)
         (run_dir / "search_protocol.json").write_text(json.dumps({
             "evaluation_mode": EVALUATION_MODE,
+            "workflow_policy_version": policy.get("policy_version"),
             "search_started_ts": time.time(), "agent_mode": args.agent_mode,
             "engine_internal_only": board.engine_internal_only,
             "reference_pack_sha256": engine.reference_pack_sha256,

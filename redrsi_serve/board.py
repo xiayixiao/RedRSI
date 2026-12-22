@@ -14,7 +14,9 @@ import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
-from redrsi_serve.cold_runtime import EVALUATION_MODE, clean_launch, cold_launch_schema, legacy_screen_failure
+from redrsi_serve.cold_runtime import (
+    EVALUATION_MODE, clean_launch, cold_evaluation_costs, cold_launch_schema, legacy_screen_failure,
+)
 from redrsi_serve.governance.contracts import (
     ActiveClaim,
     AttemptRecord,
@@ -706,7 +708,7 @@ class SharedOptimizationBoard:
                         "target_scope": r.target_scope,
                         "hypothesis": r.hypothesis,
                         "reject_reason": r.reject_reason,
-                        "rebound_call_counts": (r.eval_telemetry or {}).get("rebound_call_counts"),
+                        **cold_evaluation_costs(r.apply_mode, r.gpu_eval_sec, r.eval_telemetry),
                     }
                     for r in self._decision_rejections[-25:]
                 ],

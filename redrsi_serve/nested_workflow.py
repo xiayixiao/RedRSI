@@ -7,7 +7,7 @@ backward compatibility.
 
 from __future__ import annotations
 
-from redrsi_serve.cold_runtime import resolve_cold, retired_advice
+from redrsi_serve.cold_runtime import cold_evaluation_costs, resolve_cold, retired_advice
 
 import ast
 import concurrent.futures
@@ -59,15 +59,15 @@ from redrsi_serve.stagnation_doctor import run_stagnation_doctor as run_deepseek
 
 _EVALUATION_RULE = (
     "The controller uses cold_restart for every candidate. Fresh workers initialize the model and load weights. "
-    "Optimize inference on the full workload under the frozen numerical and SLO constraints. "
-    "Startup time is outside the scored inference window."
+    "Never reject or deprioritize a candidate solely because it requires a restart. "
+    "Choose the highest-ROI lossless optimization under the frozen numerical and SLO constraints. "
+    "Startup and warmup count toward the exploration budget and are excluded from the full-workload inference score."
 )
 
 
 def _runtime_evidence(context: Dict[str, Any]) -> Dict[str, Any]:
     """Keep the measured configuration, worker inspection and queue state in the model context."""
     runtime = dict(context)
-    runtime.pop("observed_cold_start_sec", None)
     runtime.pop("resident_buffer_rows", None)
     capabilities = dict(runtime.get("execution_capabilities") or {})
     capabilities.pop("hot_update", None)
@@ -95,12 +95,16 @@ def _measurement_evidence(telemetry: Dict[str, Any]) -> Dict[str, Any]:
 
 def _attempt_evidence(row: Dict[str, Any]) -> Dict[str, Any]:
     """An accepted change and its measurements remain useful after its evaluation method retires."""
-    evidence = {k: v for k, v in row.items() if k not in {"apply_mode", "gpu_eval_sec", "rebound_call_counts"}}
+    evidence = {k: v for k, v in row.items() if k not in {"apply_mode", "rebound_call_counts"}}
     for key in ("hypothesis", "target_scope", "reject_reason"):
         if retired_advice(evidence.get(key)):
             evidence.pop(key, None)
     if "eval_telemetry" in row:
-        evidence["eval_telemetry"] = _measurement_evidence(row["eval_telemetry"] or {})
+        # Accepted rows carry raw timings. Rejected rows are compacted by the board.
+        telemetry = row["eval_telemetry"] or {}
+        gpu_eval_sec = evidence.pop("gpu_eval_sec", None)
+        evidence.update(cold_evaluation_costs(row.get("apply_mode"), gpu_eval_sec, telemetry))
+        evidence["eval_telemetry"] = _measurement_evidence(telemetry)
     return evidence
 
 
@@ -561,12 +565,6 @@ class ParallelNestedWorkflowRunner:
             can_manage_fleet = (self.role == "global_coordinator" and self.agent_mode == "parallel"
                                 and not getattr(self.team_mgr, "static_workflow_lock", False))
             if can_manage_fleet:
-                runtime_overview["fleet_mission"] = (
-                    "Inspect fleet_health_summary, stage_waterfall and hotspots. Use fleet_actions to spawn "
-                    "specialists for measured bottlenecks or remove inapplicable or unproductive specialists. "
-                    "Count completed GPU evaluations. Removing a duplicate requires at least 3 evaluations "
-                    "without acceptance. A sole applicable specialist requires at least 8."
-                )
                 runtime_overview["fleet_health_summary"] = [
                     {k: v for k, v in row.items() if k != "dead_path_hits"}
                     for row in (snap.get("fleet_health_summary") or [])
@@ -612,9 +610,11 @@ class ParallelNestedWorkflowRunner:
                     if self.board.engine_internal_only
                     else ""
                 )
+                # A complete launch proposal may skip the later Analyze call.
+                ranking_rule = next(iter(self.policy.get("coarse_to_fine_rules") or []), "")
                 inv_user = (
                     f"## Specialist Role `{self.role}` Investigation Context\n"
-                    f"{_EVALUATION_RULE}\n"
+                    f"{_EVALUATION_RULE}\n{ranking_rule}\n"
                     f"```json\n{json.dumps(step_ctx, ensure_ascii=False, indent=2)}\n```\n\n"
                     "Use read-only tools (`read_file_range`, `search_codebase`, `inspect_runtime_state`, `check_python_syntax`) "
                     "to inspect real engine files in your scope (`seed_candidate_files_in_your_scope` / `allowed_file_globs`) "
@@ -720,8 +720,8 @@ class ParallelNestedWorkflowRunner:
                     f"## Runtime & Profiler Context\n```json\n{json.dumps(slim_overview, ensure_ascii=False, indent=2)}\n```\n\n"
                     f"## Exact Verbatim Current Source Windows (HEAD `{snap.get('current_commit')}` — copy `search` character-for-character!)\n"
                     f"```json\n{json.dumps(editable_sources, ensure_ascii=False, indent=2)}\n```\n\n"
-                    "Synthesize ONE evidence-backed lossless optimization inside `your_allowed_acl`. Respect "
-                    "`in_flight_claims_by_peers` and avoid repeating the same failed patch under unchanged conditions.\n"
+                    "Synthesize ONE highest-ROI lossless optimization strictly inside `your_allowed_acl` (avoid "
+                    "`in_flight_claims_by_peers` and `harmful_and_tested_ledger`) and emit the executable patch directly:\n"
                     "- Put delta launch flags in `launch_overrides` (only keys from `allowed_launch_keys`), delta env vars in `env_overrides`, "
                     "and exact verbatim source edits in `search_replace_blocks` (`[{\"file\": \"...\", \"symbol\": \"...\", \"search\": \"...\", \"replace\": \"...\"}]`).\n"
                     f"{stage_1p1d_hint}{coord_imp_hint}"
@@ -767,8 +767,8 @@ class ParallelNestedWorkflowRunner:
                     f"```json\n{json.dumps({'decision': inv_report.get('decision'), 'steps_trace': inv_report.get('steps_trace')}, ensure_ascii=False, indent=2)}\n```\n\n"
                     f"## Runtime & Profiler Context\n"
                     f"```json\n{json.dumps(slim_overview, ensure_ascii=False, indent=2)}\n```\n\n"
-                    "Select ONE evidence-backed lossless optimization inside `your_allowed_acl`. Respect "
-                    "`in_flight_claims_by_peers` and avoid repeating the same failed patch under unchanged conditions. Output JSON:\n"
+                    "Select ONE highest-ROI lossless optimization strictly inside `your_allowed_acl` (not claimed in `in_flight_claims_by_peers` "
+                    "and not in `harmful_and_tested_ledger`). Output JSON:\n"
                     '{"summary": "一句话清晰假设与预期收益机制", "target_scope": "file.py::symbol or launch::key", '
                     '"inspect_targets": [{"file": "path/in/your/acl.py", "symbol": "ClassOrFunc"}]'
                     + (', "fleet_actions": []}' if can_manage_fleet else '}')
@@ -908,7 +908,7 @@ class ParallelNestedWorkflowRunner:
                     f"你的角色 `{self.role}` 合法启动参数 `allowed_launch_keys`: {json.dumps(acl_info.get('allowed_launch_keys') or [], ensure_ascii=False)}\n"
                     f"你的角色合法文件范围 `allowed_file_globs`: {json.dumps(acl_info.get('allowed_file_globs') or [], ensure_ascii=False)}\n"
                     f"当前 `accepted_launch`: {json.dumps(snap.get('current_launch') or {}, ensure_ascii=False)}\n\n"
-                    "请在本轮修正该问题。若候选重复、越权或枚举值非法，请提出有证据支持的合法改动。若 `search` 未逐字匹配，请复制上方的真实源码片段。只输出修正后的 JSON 对象。\n"
+                    "请在本轮修正该问题。若候选重复、越权或枚举值非法，则更换尚未测试过的合法高价值优化点。若 `search` 未逐字匹配，请严格复制上方的真实源码片段。只输出修正后的 JSON 对象。\n"
                     '{"summary": "...", "mechanism": "...", "target_scope": "...", "launch_overrides": {}, "env_overrides": {}, '
                     '"prefill_launch_updates": {}, "decode_launch_updates": {}, "search_replace_blocks": [], "test_content": ""}'
                 )
@@ -962,7 +962,9 @@ class ParallelNestedWorkflowRunner:
             # =================================================================
             # STEP 6/6: DECIDE & PERSIST SHARED TASK NOTES
             # =================================================================
-            tel_str = json.dumps(_measurement_evidence(rec.eval_telemetry or {}), ensure_ascii=False)
+            feedback = _measurement_evidence(rec.eval_telemetry or {})
+            feedback.update(cold_evaluation_costs(rec.apply_mode, rec.gpu_eval_sec, rec.eval_telemetry))
+            tel_str = json.dumps(feedback, ensure_ascii=False)
             fleet_str = f" | Fleet autoscaling: {fleet_notes}" if fleet_notes else ""
             is_transient_rej = not rec.accepted and not rejection_affects_decisions(
                 rec.apply_mode, rec.reject_reason)

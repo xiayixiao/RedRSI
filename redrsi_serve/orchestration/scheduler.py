@@ -1,4 +1,4 @@
-"""Duration-Aware SJF Verification Task Scheduler with Linear Aging and CPU Precheck Pool."""
+"""Schedule verification by observed service time with a 60-second aging threshold."""
 
 from __future__ import annotations
 
@@ -35,7 +35,7 @@ def _resolve_acl_verifier():
 
 
 # ---------------------------------------------------------------------------
-# Central Accelerator Scheduler (CPU Precheck/Compile Pool -> FIFO ReadyQueue -> Single Lock)
+# Central Accelerator Scheduler (CPU Precheck/Compile Pool -> Ready Queue -> Single Lock)
 # ---------------------------------------------------------------------------
 
 @dataclass(order=True)
@@ -136,10 +136,7 @@ class CentralGPUScheduler:
         now = time.monotonic()
         active = bool(self._active_item is not None and not self._active_item.fut.done())
         idle_sec = now-self._idle_started if self._idle_started is not None else 0.0
-        policy = ("FIFO cold restarts with exclusive model validation"
-                  if getattr(self.engine, "disable_hot_runtime", False)
-                  else "observed service time with 60s aging; exclusive model validation")
-        state = {'policy': policy,
+        state = {'policy': 'observed service time with 60s aging; exclusive model validation',
                  'ready': [{'req_id': x.req.req_id, 'agent_id': x.req.agent_id, 'kind': x.kind,
                             'class': self._cost_key(x), 'wait_sec': round(now-x.queued_at, 3),
                             'estimated_service_sec': round(self._estimated_seconds(x), 3)}
@@ -175,14 +172,13 @@ class CentralGPUScheduler:
         now = time.monotonic()
         if not pending or self._stop_ev.is_set() or now < self._profile_retry_after:
             return
-        cold = getattr(self.engine, "disable_hot_runtime", False)
-        if not cold and self._last_profile_finished is not None and now-self._last_profile_finished < self.profile_min_interval_sec:
+        if self._last_profile_finished is not None and now-self._last_profile_finished < self.profile_min_interval_sec:
             return
-        with self._ready_q.mutex:
-            has_hot_waiting = any(not x.fut.done() and x.priority < 2 for x in self._ready_q.queue)
-        if has_hot_waiting:
-            return
-        if not cold and now-pending['since'] < self.profile_max_age_sec:
+        if not getattr(self.engine, "disable_hot_runtime", False):
+            with self._ready_q.mutex:
+                if any(not x.fut.done() and x.priority < 2 for x in self._ready_q.queue):
+                    return
+        if now-pending['since'] < self.profile_max_age_sec:
             if not self._ready_q.empty() or now-self._last_dispatch_finished < self.profile_idle_grace_sec:
                 return
         # This runs only in the GPU consumer, never alongside validation. Several
@@ -359,9 +355,6 @@ class CentralGPUScheduler:
             future.set_result(result)
 
     def _next_ready_item(self) -> _QueuedItem:
-        if getattr(self.engine, "disable_hot_runtime", False):
-            # All cold jobs have equal priority. Sequence number is the FIFO tie-breaker.
-            return self._ready_q.get(timeout=1.0)
         items = [self._ready_q.get(timeout=1.0)]
         while True:
             try:
@@ -377,19 +370,20 @@ class CentralGPUScheduler:
         if not items:
             raise queue.Empty
         now = time.monotonic()
-        # Strict Fast-First SJF: Weight-resident hot work (<35s, priority < 2) ALWAYS runs ahead of
-        # multi-minute cold restarts (priority == 2) unless a cold item has waited > max(900s, 3x cold cost).
-        hot_items = [x for x in items if x.priority < 2]
-        cold_items = [x for x in items if x.priority == 2]
-        aged_hot = [x for x in hot_items if now - x.queued_at >= 60.0]
-        aged_cold = [x for x in cold_items if now - x.queued_at >= 60.0 and self._hot_evals_since_cold >= 3]
-        aged = aged_hot + aged_cold
+        # Cold-only candidates share one observed cost. Age all of them independently
+        # of the historical mixed-mode counters and break equal costs by ready order.
+        cold_only = getattr(self.engine, "disable_hot_runtime", False)
+        hot_items = [] if cold_only else [x for x in items if x.priority < 2]
+        aged = [
+            x for x in items if now - x.queued_at >= 60.0
+            and (cold_only or x.priority < 2 or self._hot_evals_since_cold >= 3)
+        ]
         if aged:
             chosen = min(aged, key=lambda x: x.seq)
         elif hot_items:
             chosen = min(hot_items, key=lambda x: (self._estimated_seconds(x), x.seq))
-        elif getattr(self.engine, "_server_dirty", False) and cold_items:
-            chosen = min(cold_items, key=lambda x: x.seq)
+        elif not cold_only and getattr(self.engine, "_server_dirty", False):
+            chosen = min(items, key=lambda x: x.seq)
         else:
             chosen = min(items, key=lambda x: (self._estimated_seconds(x), x.seq))
         for item in items:

@@ -261,7 +261,6 @@ class WorkflowAndFleetEvolver:
             if accepted:
                 st["accepts"] = int(st.get("accepts") or 0) + 1
                 st["consecutive_rejects"] = 0
-                st["dead_hits"] = 0
                 # Clear role retirement cooldowns because the accepted head shifted runtime behavior!
                 self.retired_roles.clear()
                 self.generation += 1
@@ -281,26 +280,8 @@ class WorkflowAndFleetEvolver:
                     clue,
                     {"agent_id": agent_id, "role": role, "speedup_pct": speedup_pct, "commit": current_commit},
                 )
-            else:
-                if "No effective runtime change" not in (reject_reason or ""):
-                    st["consecutive_rejects"] = int(st.get("consecutive_rejects") or 0) + 1
-
-                # Harvest 0-call dead symbols so NO agent repeats them!
-                call_counts = tel.get("rebound_call_counts") or {}
-                if isinstance(call_counts, dict) and call_counts:
-                    dead_now = [sym for sym, cnt in call_counts.items() if int(cnt or 0) == 0]
-                    if dead_now and len(dead_now) == len(call_counts):
-                        st["dead_hits"] = int(st.get("dead_hits") or 0) + 1
-                        added = []
-                        for ds in dead_now:
-                            if ds not in self.dead_symbols:
-                                self.dead_symbols[ds] = f"0 runtime calls in #{target_scope}"
-                                added.append(ds)
-                        if added:
-                            self.generation += 1
-                            msg = f"Blacklisted dead symbol(s) {added} (0 runtime/capture calls) across all agents."
-                            self.evolved_guardrails.append(f"Dead-Branch Ban: Never edit {added} (verified 0 runtime calls).")
-                            self._record_event_unlocked("dead_symbol_blacklisted", msg, {"symbols": added, "agent_id": agent_id})
+            elif "No effective runtime change" not in (reject_reason or ""):
+                st["consecutive_rejects"] = int(st.get("consecutive_rejects") or 0) + 1
 
             self._persist_unlocked()
 
@@ -419,7 +400,6 @@ class WorkflowAndFleetEvolver:
                 ag = live_agents.get(aid) or {}
                 accepts = int(ag.get("accepts") or 0)
                 cons_rej = int(ag.get("consecutive_rejects") or 0)
-                dead_hits = int(ag.get("dead_path_hits") or 0)
                 st_local = self.agent_stats.get(aid) or {}
                 cons_pf = int(st_local.get("consecutive_preflight_blocks") or 0)
 
@@ -430,8 +410,8 @@ class WorkflowAndFleetEvolver:
                     if cons_rej >= 2 or cons_pf >= 2 or (ready_q >= 3 and ds_waiting >= 3):
                         prune_candidates.append((1, aid, role, f"auto_prune_redundant_clone(rej={cons_rej},pf={cons_pf},rq={ready_q})"))
                         continue
-                if accepts == 0 and (cons_rej >= 3 or dead_hits >= 2 or cons_pf >= 3):
-                    prune_candidates.append((2, aid, role, f"auto_prune_ineffective(rej={cons_rej},dead={dead_hits},pf={cons_pf})"))
+                if accepts == 0 and (cons_rej >= 3 or cons_pf >= 3):
+                    prune_candidates.append((2, aid, role, f"auto_prune_ineffective(rej={cons_rej},pf={cons_pf})"))
 
         ranked_demand = self.compute_bottleneck_role_demand(full)
         with self._lock:
@@ -488,7 +468,7 @@ class WorkflowAndFleetEvolver:
 
             evolved_mission = (
                 f"[Auto-Backfilled Gen {self.generation}] {mission_hint}. "
-                "Strictly avoid prior rejected patches and dead symbols in `workflow_evolution`."
+                "Strictly avoid prior rejected patches in `harmful_and_tested_ledger`."
             )
             sp = team_mgr.spawn_agent_online(
                 {"role": role, "agent_id": f"agent_{role}", "mission": evolved_mission},
@@ -522,7 +502,7 @@ class WorkflowAndFleetEvolver:
                         {
                             "role": top_role,
                             "agent_id": f"agent_{top_role}_boost",
-                            "mission": f"[GPU-Starvation Boost] Propose an independent optimization for cold evaluation: {top_hint}",
+                            "mission": f"[GPU-Starvation Boost] Propose a fast orthogonal optimization: {top_hint}",
                         },
                         reason=f"auto_scale_starvation(no_ready={no_ready_streak:.0f}s,score={top_score})",
                     )

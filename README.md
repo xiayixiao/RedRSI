@@ -20,11 +20,13 @@
 
 ## Current runtime
 
-This branch runs **cold evaluations only** (`cold_only`) in parallel, serial and direct mode. Candidates that pass CPU checks enter a FIFO device queue. After applicable unit tests, each candidate launches new workers, reloads weights, passes the frozen numerical check and runs an untimed full-workload warmup before the timed benchmark. Rejection stops the candidate and restores the accepted files and configuration. Startup time is recorded separately from inference performance.
+This branch runs **cold evaluations only** (`cold_only`) in parallel, serial and direct mode. The scheduler validates one candidate at a time using observed service time and a 60-second aging threshold. Cold candidates share a cost estimate, so ties follow ready order. After applicable unit tests, each candidate launches new workers, reloads weights, passes the frozen numerical check and runs an untimed full-workload warmup before the timed benchmark. Rejection stops the candidate and restores the accepted files and configuration. Startup time is recorded separately from inference performance.
 
 Hot updates, in-place graph recapture, resident weights, explicit prefetch, shared compilation caches, FastProbe and MatchedWave are paused. Native startup graph capture remains available. The OS page cache is left intact. Hot-swap figures, logs and speedups below describe earlier experiments. The compatibility flag `--allow-cold-restart` has no effect. Omit `--weight-resident-only` and nonzero `--resident-prefill-capacity`. Start a new run to avoid mixing historical and cold-only baselines.
 
-Agents rank proposals by expected inference gains on the full workload. Before deduplication and access checks, the controller strips fast-start, weight-residency and shared compiler-cache settings from proposals while retaining other source and configuration changes. An empty proposal does not enter the device queue. Legacy tier declarations do not affect evaluation.
+Parallel and serial agents rank proposals by expected full-workload gains per unit of exploration time (ROI). They consider measured bottlenecks and the time spent deciding, waiting, applying or reverting changes and evaluating candidates. Startup and warmup use search time but are excluded from the inference score. A required restart alone never lowers a proposal's priority. The controller records the policy version in `search_protocol.json` under `workflow_policy_version`.
+
+Before deduplication and access checks, the controller strips fast-start, weight-residency and shared compiler-cache settings from proposals while retaining other source and configuration changes. An empty proposal does not enter the device queue. Legacy tier declarations do not affect evaluation.
 
 On resume, logs remain available for audit. Rejections from retired hot updates and short screens are excluded from deduplication, no-gain streaks, fleet pruning and agent context. The first migration rebuilds counters from the available board and `attempts.jsonl` records. Missing records cannot be recovered. The accepted engine revision and performance baseline carry over.
 
