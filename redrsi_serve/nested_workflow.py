@@ -7,6 +7,8 @@ backward compatibility.
 
 from __future__ import annotations
 
+from redrsi_serve.cold_runtime import resolve_cold
+
 import ast
 import concurrent.futures
 import json
@@ -249,7 +251,7 @@ class ParallelNestedWorkflowRunner:
                 target_scope = f"native_ext::{cuda_ext_obj.ext_name}"
 
         test_code = str(imp_out.get("test_content") or imp_out.get("unit_test_code") or "")
-        eval_mode = str(imp_out.get("eval_mode") or imp_out.get("declared_eval_tier") or "").strip()
+        eval_mode = str(imp_out.get("eval_mode") or imp_out.get("declared_eval_tier") or "cold_restart").strip()
         req = PatchRequest(
             req_id=f"{self.role[:4]}-r{self.round_num:02d}-{uuid.uuid4().hex[:5]}",
             agent_id=self.agent_id,
@@ -297,16 +299,13 @@ class ParallelNestedWorkflowRunner:
         ortho_info: Dict[str, Any],
     ) -> Tuple[bool, str]:
         """Run all fast 0-GPU workflow preflight gates (returns `(ok, detailed_error_for_self_repair)`)."""
-        if self.evolver is not None and req.all_edits():
-            dead_err = self.evolver.check_dead_symbol_preflight(req.all_edits())
-            if dead_err:
-                return False, dead_err
-
+        resolve_cold(req)
         ok_acl, acl_err, cand_sources = verify_role_write_acl_and_hygiene(
             req,
             self.engine_dir,
             cli_schema=self.board.cli_schema,
-            weight_resident_only=self.board.weight_resident_only,
+            weight_resident_only=False,
+            cold_only_runtime=True,
             engine_internal_only=self.board.engine_internal_only,
         )
         if not ok_acl:
@@ -317,48 +316,11 @@ class ParallelNestedWorkflowRunner:
                 snips = inspect_source_spans(self.engine_dir, [{"file": e0.file_path, "symbol": e0.symbol_name}], max_total_chars=8000)
                 if snips:
                     extra_snip = f"\nExact verbatim current source for `{e0.file_path}`:\n{json.dumps(snips, ensure_ascii=False, indent=2)}"
-            return False, f"CPU Preflight blocked (warm GPU preserved): {acl_err}{extra_snip}"
-
-        from redrsi_serve.engine_taxonomy import (
-            TIER_COLD_RESTART,
-            classify_engine_modification,
-            verify_submission_eval_tier_contract,
-        )
-        eng = getattr(self.scheduler, "engine", None)
-        hot_active = bool(getattr(eng, "_hook_supported", True) or getattr(eng, "_vllm_control_enabled", False))
-        cls_res = classify_engine_modification(
-            req,
-            self.engine_dir,
-            engine_kind=str(getattr(eng, "engine_kind", "sglang") or "sglang"),
-            candidate_sources=cand_sources,
-            runtime_context=self.board.runtime_context,
-            hot_channel_active=hot_active,
-        )
-        ok_tier, tier_err = verify_submission_eval_tier_contract(
-            req, cls_res, require_explicit_declaration=False
-        )
-        if not ok_tier:
-            return False, tier_err
-        if not req.declared_eval_tier:
-            req.declared_eval_tier = cls_res.tier
-        if (
-            cls_res.tier == TIER_COLD_RESTART
-            and self.agent_mode == "parallel"
-            and hot_active
-            and self.role in ("kernel_attn", "kernel_moe", "kernel_norm", "model_layer")
-        ):
-            return (
-                False,
-                f"Fast-Eval Role Boundary: Role `{self.role}` MUST submit `hot_fast` or `hot_graph` weight-resident patches (<35s); "
-                f"this proposal requires `cold_restart` ({'; '.join(cls_res.cold_blockers[:2])}).",
-            )
-        req.resolved_eval_tier = cls_res.tier
-        if req.recapture_decode_graph is None and cls_res.is_hot:
-            req.recapture_decode_graph = cls_res.recapture_decode_graph
+            return False, f"CPU Preflight blocked: {acl_err}{extra_snip}"
 
         dup = self.board.check_duplicate(req)
         if dup:
-            return False, f"Duplicate preflight blocked (warm GPU preserved): candidate matches prior attempt ({dup}). Propose a distinct evidence-backed candidate."
+            return False, f"Duplicate preflight blocked: candidate matches prior attempt ({dup}). Propose a distinct evidence-backed candidate."
 
         if req.launch_updates:
             prospective = dict(self.board.current_launch or {})
@@ -369,7 +331,7 @@ class ParallelNestedWorkflowRunner:
                     prospective[k] = v
             topo_ok, topo_msg = validate_topology_memory_coupling(prospective, self.board.current_launch or {})
             if not topo_ok:
-                return False, f"Topology preflight blocked (warm GPU preserved): {topo_msg}"
+                return False, f"Topology preflight blocked: {topo_msg}"
 
         return True, "ok"
 
@@ -557,8 +519,7 @@ class ParallelNestedWorkflowRunner:
                 runtime_overview["fleet_health_summary"] = snap.get("fleet_health_summary")
                 runtime_overview["available_specialist_roles"] = snap.get("available_specialist_roles")
 
-            from redrsi_serve.operator_probe import queued_probe_callback
-            micro_probe = queued_probe_callback(self.scheduler, self.board, self.agent_id, self.role, snap, stop_ev)
+
 
             toolbox = InvestigationToolbox(
                 engine_dir=self.engine_dir,
@@ -573,7 +534,7 @@ class ParallelNestedWorkflowRunner:
                     "valid_launch_flags_schema": acl_info.get("valid_launch_flags_schema"),
                     "seed_files": seed_files,
                 },
-                micro_probe_fn=micro_probe,
+                micro_probe_fn=None,
             )
             last_llm_tps = [0.0]
             last_think_s = [0.0]
@@ -609,11 +570,6 @@ class ParallelNestedWorkflowRunner:
                     "Once you have verified the exact file/symbol or CLI flag, "
                     "return `{\"action\": \"propose_candidate\", \"summary\": \"...\", \"inspect_targets\": [{\"file\": \"...\", \"symbol\": \"...\"}], \"open_clues\": [...]}`.\n"
                     "Output a single JSON object only:\n"
-                    "- Fast GPU operator experiment: request_micro_probe with probe_kind=operator_compare, reference_module/reference_symbol "
-                    "from an actual relevant kernel library, candidate_source defining candidate with the same signature, arguments and "
-                    "keyword_arguments. Each argument is {tensor:{shape:[...],dtype:float16|bfloat16|float32}} or {value:literal}. "
-                    "Record input_origin from runtime/model evidence. This queues a graph-replay operator comparison without model reload; "
-                    "it does not replace full-model correctness and speed acceptance. Inputs total at most512MiB and must fit measured free memory.\n"
                     "- Tool call: `{\"action\": \"tool\", \"tool\": \"read_file_range\", \"args\": {\"path\": \"...\", \"start_line\": 1, \"end_line\": 120}}`\n"
                     "- Ready to implement: `{\"action\": \"propose_candidate\", \"summary\": \"exact hypothesis & mechanism\", \"inspect_targets\": [{\"file\": \"...\", \"symbol\": \"...\"}]}`"
                     f"{eng_only_note}"
@@ -702,19 +658,10 @@ class ParallelNestedWorkflowRunner:
                     max_per_item=int(wf_cfg["source_window_per_item"]),
                 )
                 slim_overview = {k: v for k, v in runtime_overview.items() if k != "premounted_hot_source_windows"}
-                from redrsi_serve.engine_taxonomy import format_engine_taxonomy_prompt_guide
-                tier_guide = format_engine_taxonomy_prompt_guide(
-                    engine_kind=str(getattr(eng, "engine_kind", "sglang") or "sglang"),
-                    runtime_context=self.board.runtime_context,
-                    allow_cold_restart_for_role=(
-                        not self.board.weight_resident_only
-                        and (self.agent_mode != "parallel" or self.role not in ("kernel_attn", "kernel_moe", "kernel_norm", "model_layer"))
-                    ),
-                )
                 fused_user = (
                     f"{scenario_ctx + chr(10) + chr(10) if scenario_ctx else ''}"
                     f"## Coarse-to-Fine & Evolved Guardrails (Gen {wf_cfg['generation']})\n{rules_txt}\n{warns_txt}{coord_analyze_extra}\n\n"
-                    f"{tier_guide}\n"
+                    "Every candidate starts new workers, loads weights and runs a complete workload. Use cold_restart.\n"
                     f"## Investigation Decision\n```json\n{json.dumps(dec_obj, ensure_ascii=False, indent=2)}\n```\n\n"
                     f"## Shared Persistent Task Notes\n{self.task_notes.render_markdown(max_items=6)}\n\n"
                     f"## Runtime & Profiler Context\n```json\n{json.dumps(slim_overview, ensure_ascii=False, indent=2)}\n```\n\n"
@@ -722,12 +669,11 @@ class ParallelNestedWorkflowRunner:
                     f"```json\n{json.dumps(editable_sources, ensure_ascii=False, indent=2)}\n```\n\n"
                     "Synthesize ONE highest-ROI lossless optimization strictly inside `your_allowed_acl` (avoid `in_flight_claims_by_peers`, "
                     "`harmful_and_tested_ledger`, and `banned_dead_symbols`) and emit the executable patch directly:\n"
-                    "- Explicitly declare `\"eval_mode\"`: `\"hot_fast\"` (<0.2s apply, 0s graph recapture), `\"hot_graph\"` (~4s graph recapture), or `\"cold_restart\"`.\n"
                     "- Put delta launch flags in `launch_overrides` (only keys from `allowed_launch_keys`), delta env vars in `env_overrides`, "
                     "and exact verbatim source edits in `search_replace_blocks` (`[{\"file\": \"...\", \"symbol\": \"...\", \"search\": \"...\", \"replace\": \"...\"}]`).\n"
                     f"{stage_1p1d_hint}{coord_imp_hint}"
                     "Output strictly one JSON object:\n"
-                    '{"summary": "...", "mechanism": "...", "target_scope": "...", "eval_mode": "hot_fast", "launch_overrides": {}, "env_overrides": {}, '
+                    '{"summary": "...", "mechanism": "...", "target_scope": "...", "eval_mode": "cold_restart", "launch_overrides": {}, "env_overrides": {}, '
                     '"prefill_launch_updates": {}, "decode_launch_updates": {}, "search_replace_blocks": [], "test_content": ""}'
                 )
                 imp_out, dt_i, tps_i = self._call_llm(
@@ -808,18 +754,9 @@ class ParallelNestedWorkflowRunner:
                     max_total_chars=int(wf_cfg["source_window_total"]),
                     max_per_item=int(wf_cfg["source_window_per_item"]),
                 )
-                from redrsi_serve.engine_taxonomy import format_engine_taxonomy_prompt_guide
-                tier_guide = format_engine_taxonomy_prompt_guide(
-                    engine_kind=str(getattr(eng, "engine_kind", "sglang") or "sglang"),
-                    runtime_context=self.board.runtime_context,
-                    allow_cold_restart_for_role=(
-                        not self.board.weight_resident_only
-                        and (self.agent_mode != "parallel" or self.role not in ("kernel_attn", "kernel_moe", "kernel_norm", "model_layer"))
-                    ),
-                )
                 imp_user = (
                     f"## Step 2 Analyze Decision\n```json\n{json.dumps(analyze_out, ensure_ascii=False, indent=2)}\n```\n\n"
-                    f"{tier_guide}\n"
+                    "Every candidate starts new workers, loads weights and runs a complete workload. Use cold_restart.\n"
                     f"## Shared Persistent Task Notes\n{self.task_notes.render_markdown(max_items=8)}\n\n"
                     f"## Your Role ACL & Exact Valid Launch Flags Schema\n"
                     f"```json\n{json.dumps(acl_info, ensure_ascii=False, indent=2)}\n```\n\n"
@@ -831,12 +768,11 @@ class ParallelNestedWorkflowRunner:
                     f"```json\n{json.dumps(editable_sources, ensure_ascii=False, indent=2)}\n```\n\n"
                     "Implementation Contract:\n"
                     "- Keep changes minimal, clean, and numerically equivalent under the frozen quality gate.\n"
-                    "- Explicitly declare `\"eval_mode\"`: `\"hot_fast\"` (<0.2s apply), `\"hot_graph\"` (~4s graph recapture), or `\"cold_restart\"`.\n"
                     "- Put delta launch flags in `launch_overrides` (only keys from `allowed_launch_keys`), delta env vars in `env_overrides`, "
                     "and exact verbatim source edits in `search_replace_blocks` (`[{\"file\": \"...\", \"symbol\": \"...\", \"search\": \"...\", \"replace\": \"...\"}]`).\n"
                     f"{stage_1p1d_hint}{coord_imp_hint}"
                     "Output strictly one JSON object:\n"
-                    '{"summary": "...", "mechanism": "...", "target_scope": "...", "eval_mode": "hot_fast", "launch_overrides": {}, "env_overrides": {}, '
+                    '{"summary": "...", "mechanism": "...", "target_scope": "...", "eval_mode": "cold_restart", "launch_overrides": {}, "env_overrides": {}, '
                     '"prefill_launch_updates": {}, "decode_launch_updates": {}, "search_replace_blocks": [], "test_content": ""}'
                 )
                 imp_out, dt_i, tps_i = self._call_llm(
@@ -915,12 +851,12 @@ class ParallelNestedWorkflowRunner:
                     think_sec=dt_i,
                 )
                 repair_prompt = (
-                    f"刚才提交的 Implement 候选方案在 Step 4 CPU 快速预检阶段被拦截（GPU 热机未受影响）：\n{cpu_err[-2400:]}\n\n"
+                    f"刚才提交的 Implement 候选方案在 Step 4 CPU 快速预检阶段被拦截：\n{cpu_err[-2400:]}\n\n"
                     f"你的角色 `{self.role}` 合法启动参数 `allowed_launch_keys`: {json.dumps(acl_info.get('allowed_launch_keys') or [], ensure_ascii=False)}\n"
                     f"你的角色合法文件范围 `allowed_file_globs`: {json.dumps(acl_info.get('allowed_file_globs') or [], ensure_ascii=False)}\n"
                     f"当前 `accepted_launch`: {json.dumps(snap.get('current_launch') or {}, ensure_ascii=False)}\n\n"
-                    "请立即同轮在线修正该问题（必须明确声明匹配的 `\"eval_mode\": \"hot_fast\" | \"hot_graph\" | \"cold_restart\"`；若为重复/越权/非法枚举则更换尚未测试过的合法高价值优化点；若为 `search` 未逐字匹配则严格复制上方给出的真实逐字源码片段），直接输出修正后的严格 JSON 对象：\n"
-                    '{"summary": "...", "mechanism": "...", "target_scope": "...", "eval_mode": "hot_fast", "launch_overrides": {}, "env_overrides": {}, '
+                    "请立即同轮在线修正该问题（必须明确声明匹配的 `\"eval_mode\": \"cold_restart\"`；若为重复/越权/非法枚举则更换尚未测试过的合法高价值优化点；若为 `search` 未逐字匹配则严格复制上方给出的真实逐字源码片段），直接输出修正后的严格 JSON 对象：\n"
+                    '{"summary": "...", "mechanism": "...", "target_scope": "...", "eval_mode": "cold_restart", "launch_overrides": {}, "env_overrides": {}, '
                     '"prefill_launch_updates": {}, "decode_launch_updates": {}, "search_replace_blocks": [], "test_content": ""}'
                 )
                 imp_out, dt_i, tps_i = self._call_llm(
@@ -938,7 +874,7 @@ class ParallelNestedWorkflowRunner:
             claimed_scope = req.target_scope
 
             # =================================================================
-            # STEP 5/6: MEASURE (Central Accelerator Mutex Queue -> FastProbe -> Full SLO Bench)
+            # STEP 5/6: MEASURE (Central Accelerator Mutex Queue -> Cold restart -> Full SLO Bench)
             # =================================================================
             self.board.update_agent_status(
                 self.agent_id,
@@ -953,14 +889,22 @@ class ParallelNestedWorkflowRunner:
                 hot_plugged=self.hot_plugged,
             )
             fut = self.scheduler.submit(req)
+            renew_at = time.monotonic() + 60
             # Observation timeouts must not abandon an executing GPU request and submit a competing one.
             while True:
                 try:
                     rec: AttemptRecord = fut.result(timeout=5.0)
                     break
                 except concurrent.futures.TimeoutError:
+                    if fut.done():
+                        rec = fut.result()
+                        break
                     if stop_ev.is_set() and fut.cancel():
                         return
+                    # Cold jobs can outlast the claim while waiting for the GPU.
+                    if not stop_ev.is_set() and time.monotonic() >= renew_at:
+                        self.board.try_claim(self.agent_id, self.role, req.target_scope, req.hypothesis)
+                        renew_at = time.monotonic() + 60
 
             # =================================================================
             # STEP 6/6: DECIDE & PERSIST SHARED TASK NOTES

@@ -78,6 +78,8 @@ def main():
     ap.add_argument('--resident-prefill-capacity', type=int, default=0)
     ap.add_argument('--wait', action='store_true')
     args = ap.parse_args()
+    if args.resident_prefill_capacity:
+        ap.error("Resident prefill reservation is paused during cold evaluation")
     if min(args.cold_repeats, args.timed_repeats, args.requests, args.concurrency) < 1:
         ap.error('Repetition and workload sizes must be positive')
     source = pathlib.Path(args.source_run).resolve()

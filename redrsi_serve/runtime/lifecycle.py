@@ -1,4 +1,4 @@
-"""Serving Worker Lifecycle, IPC Resident Weight Cache Daemon, and Process Supervision."""
+"""Cold serving worker lifecycle, cache isolation and process supervision."""
 
 from __future__ import annotations
 
@@ -45,6 +45,7 @@ from redrsi_serve.engine_taxonomy import (
     classify_engine_modification,
     patch_sglang_source_for_hot_reload,
 )
+from redrsi_serve.cold_runtime import CACHE_DIRS, clean_environment, clean_launch
 from redrsi_serve.measurement import require_complete_measurement
 from redrsi_serve.native_environment import merge_paths, native_environment
 from redrsi_serve.process_ownership import owned_processes, terminate_owned
@@ -76,6 +77,10 @@ from redrsi_serve.workload_observation import observe_sglang_workers
 class EngineLifecycleMixin:
     """Manages process environment, IPC weight-cache daemon, startup/restart, and clean shutdown."""
 
+    def _generation_cache(self) -> pathlib.Path:
+        # Discard only this controller's own compilation caches when workers exit.
+        return self.run_dir / "runtime_cache" / (self._generation_id or "setup")
+
     def build_env(self) -> Dict[str, str]:
         env = native_environment(getattr(self,'_native_environment',os.environ),self.engine_kind,self.engine_dir)
         self.csrc_build_dir.mkdir(parents=True, exist_ok=True)
@@ -99,16 +104,18 @@ class EngineLifecycleMixin:
                                        env.get('CUDA_VISIBLE_DEVICES','__unset__'),compat):
                     env["LD_LIBRARY_PATH"] = compat + (":" + env["LD_LIBRARY_PATH"] if env.get("LD_LIBRARY_PATH") else "")
 
-        jit_dir = self.run_dir.parent / ".redrsi_jit_cache"
-        for sub_d in ("", "triton", "torch-ext", "sglang_cache", "deep_gemm", "flashinfer", "vllm_cache", "inductor", "ascend_cache"):
-            with contextlib.suppress(OSError):
-                (jit_dir / sub_d if sub_d else jit_dir).mkdir(parents=True, exist_ok=True)
+        cold = getattr(self, "disable_hot_runtime", False)
+        if cold:
+            clean_environment(env)
+        jit_dir = self._generation_cache() if cold else self.run_dir.parent / ".redrsi_jit_cache"
+        for subdir in CACHE_DIRS.values():
+            (jit_dir / subdir).mkdir(parents=True, exist_ok=True)
         no_proxy_hosts = ",".join([h for h in [self.decode_host, *self.peer_hosts] if h])
         no_proxy_val = f"localhost,127.0.0.1,::1{',' + no_proxy_hosts if no_proxy_hosts else ''}"
         env.update({
             "OPEN_RSI_V12_HOT_HOOK": "0" if getattr(self, "disable_hot_runtime", False) else "1",
-            "OPEN_RSI_V12_CMD_DIR": "" if getattr(self, "disable_hot_runtime", False) else str(self.run_dir),
-            "VLLM_SERVER_DEV_MODE": "1",
+            "OPEN_RSI_V12_CMD_DIR": str(self.run_dir),  # Also identifies owned child processes.
+            "VLLM_SERVER_DEV_MODE": "0" if cold else "1",
             "SGLANG_ADMIN_API_KEY": _ADMIN_KEY,
             "SGLANG_SKIP_SGL_KERNEL_VERSION_CHECK": "1",
             "FLASHINFER_DISABLE_VERSION_CHECK": "1",
@@ -117,18 +124,7 @@ class EngineLifecycleMixin:
             "TRANSFORMERS_OFFLINE": "1",
             "NO_PROXY": no_proxy_val,
             "no_proxy": no_proxy_val,
-            "TRITON_CACHE_DIR": str(jit_dir / "triton"),
-            "TORCH_EXTENSIONS_DIR": str(jit_dir / "torch-ext"),
-            "SGLANG_CACHE_DIR": str(jit_dir / "sglang_cache"),
-            "SGLANG_DG_CACHE_DIR": str(jit_dir / "deep_gemm"),
-            "DG_JIT_CACHE_DIR": str(jit_dir / "deep_gemm"),
-            "FLASHINFER_WORKSPACE_BASE": str(jit_dir / "flashinfer"),
-            "VLLM_CACHE_ROOT": str(jit_dir / "vllm_cache"),
-            "TORCHINDUCTOR_CACHE_DIR": str(jit_dir / "inductor"),
-            "TORCHINDUCTOR_FX_GRAPH_CACHE": "1",
-            "ASCEND_CACHE_PATH": str(jit_dir / "ascend_cache"),
-            # Disable the 65,536-M single-threaded startup precompile sweep (saves ~83s per restart; active Ms JIT & cache on demand)
-            "SGLANG_JIT_DEEPGEMM_PRECOMPILE": "0",
+            **{key: str(jit_dir / subdir) for key, subdir in CACHE_DIRS.items()},
         })
         if self.accelerator_profile.get("vendor") == "ascend":
             if pathlib.Path("/host-lib64/libhrn5-rdmav34.so").is_file():
@@ -146,7 +142,10 @@ class EngineLifecycleMixin:
             env.setdefault("SGLANG_DISAGG_EXPANDED_INPUT_LEN", "1")
             env.setdefault("NCCL_SOCKET_IFNAME", os.environ.get("REDRSI_NCCL_SOCKET_IFNAME", "eth0"))
             env.setdefault("SGLANG_NUMA_BIND_V2", "0")
-        for ek, ev in self.env_overrides.items():
+        overrides = dict(self.env_overrides)
+        if cold:
+            clean_environment(overrides)
+        for ek, ev in overrides.items():
             if ek in ('LD_LIBRARY_PATH','ASCEND_CUSTOM_OPP_PATH','PYTHONPATH','PATH'):
                 env[str(ek)]=merge_paths(ev,env.get(str(ek)))
             else:env[str(ek)] = str(ev)
@@ -162,6 +161,8 @@ class EngineLifecycleMixin:
                 self.agent_session_suite.close()
 
     def _vllm_control(self, action, timeout=30, **parameters):
+        if action not in {"ping", "flush_cache", "profile_start", "profile_stop"}:
+            raise RuntimeError("Control action unavailable during cold evaluation")
         return _http_json_url(f'http://127.0.0.1:{self.port}/orsi/control',
             {'action':action,**parameters},timeout=timeout,
             extra_headers={'Authorization':'Bearer '+self._vllm_control_token})
@@ -176,6 +177,8 @@ class EngineLifecycleMixin:
                 raise RuntimeError('Accepted service recovery failed numerical gate: '+reason)
 
     def run_operator_probe(self, spec):
+        if getattr(self, "disable_hot_runtime", False):
+            raise RuntimeError("Resident operator probes are paused")
         self.ensure_accepted_service()
         try:
             if self.engine_kind=='vllm' and self._vllm_control_enabled:
@@ -506,10 +509,15 @@ class EngineLifecycleMixin:
 
     def start_or_restart_server(self) -> None:
         if self._stop_requested.is_set():raise InterruptedError('Engine startup cancelled')
+        cold = getattr(self, "disable_hot_runtime", False)
+        if cold:
+            clean_environment(self.env_overrides)
+            for config in (self.launch_cfg, self.prefill_overrides, self.decode_overrides):
+                clean_launch(config)
         boot_preview = dict(self.launch_cfg)
         prev_wc_sig = getattr(self, "_weight_cache_sig", None)
         keep_wc = bool(
-            prev_wc_sig is not None
+            not cold and prev_wc_sig is not None
             and prev_wc_sig == self._compute_weight_cache_sig(boot_preview)
         )
         if keep_wc:
@@ -526,7 +534,7 @@ class EngineLifecycleMixin:
         # scheduling budget before any inference/measurement. Never resize a
         # symmetric P2P allocation underneath an already-captured graph.
         boot_launch = dict(self.launch_cfg)
-        if not self.decode_host and "weight_cache_mode" not in boot_launch:
+        if not cold and not self.decode_host and "weight_cache_mode" not in boot_launch:
             if self._ensure_weight_cache_daemon(boot_launch, env):
                 boot_launch["weight_cache_mode"] = "client"
                 schema = getattr(self, "_cli_schema_cache", None) or {}
@@ -534,7 +542,7 @@ class EngineLifecycleMixin:
                     boot_launch["skip_server_warmup"] = True
         active_prefill = {**self.launch_cfg, **(self.prefill_overrides if self.decode_host else {})}
         original_prefill = {k:active_prefill[k] for k in ('chunked_prefill_size','max_prefill_tokens') if k in active_prefill}
-        reserve = self.engine_kind == 'sglang' and len(original_prefill) == 2 and all(isinstance(v,int) and v>0 for v in original_prefill.values())
+        reserve = not cold and self.engine_kind == 'sglang' and len(original_prefill) == 2 and all(isinstance(v,int) and v>0 for v in original_prefill.values())
         reserve = reserve and self.resident_prefill_capacity > max(original_prefill.values())
         if reserve:
             boot_launch.update(chunked_prefill_size=self.resident_prefill_capacity, max_prefill_tokens=self.resident_prefill_capacity)
@@ -580,7 +588,7 @@ class EngineLifecycleMixin:
 
                     peer_env_sub = {
                         k: v for k, v in env.items()
-                        if k.startswith((
+                        if k in CACHE_DIRS or k.startswith((
                             "PYTHONPATH", "OPEN_RSI_", "VLLM_", "ASCEND_", "HCCL_", "GLOO_", "TP_", "PYTORCH_",
                             "OMP_", "RAYON_", "TASK_QUEUE_", "RSI_", "TRITON_", "TORCH_", "TORCHINDUCTOR_",
                             "HF_", "TRANSFORMERS_", "NO_PROXY", "no_proxy", "LD_LIBRARY_PATH", "LD_PRELOAD", "PATH",
@@ -630,7 +638,7 @@ class EngineLifecycleMixin:
                     boot_launch["master_port"] = int(boot_launch.get("master_port") or 29680)
                     peer_env_sub = {
                         k: v for k, v in env.items()
-                        if k.startswith((
+                        if k in CACHE_DIRS or k.startswith((
                             "PYTHONPATH", "OPEN_RSI_", "VLLM_", "ASCEND_", "HCCL_", "GLOO_", "TP_", "PYTORCH_",
                             "OMP_", "RAYON_", "TASK_QUEUE_", "RSI_", "TRITON_", "TORCH_", "TORCHINDUCTOR_",
                             "HF_", "TRANSFORMERS_", "NO_PROXY", "no_proxy", "LD_LIBRARY_PATH", "LD_PRELOAD", "PATH",
@@ -683,7 +691,7 @@ class EngineLifecycleMixin:
                         self.baseline_startup_sec * (1.65 if (self.peer_hosts or is_vllm_boot) else 1.45) + extra_headroom,
                     ),
                 )
-                if self.baseline_startup_sec > 0.0
+                if not cold and self.baseline_startup_sec > 0.0
                 else 900.0
             )
             deadline = time.monotonic() + boot_timeout_s
@@ -698,7 +706,7 @@ class EngineLifecycleMixin:
                 if cur_sz != last_log_sz:
                     last_log_sz = cur_sz
                     last_log_growth_ts = time.monotonic()
-                elif self.baseline_startup_sec > 0.0 and (time.monotonic() - t_boot) > 45.0 and (time.monotonic() - last_log_growth_ts) > 85.0:
+                elif not cold and self.baseline_startup_sec > 0.0 and (time.monotonic() - t_boot) > 45.0 and (time.monotonic() - last_log_growth_ts) > 85.0:
                     self.stop_server()
                     raise RuntimeError(f"Engine startup stalled (0 bytes log output for 85s; fast-aborted instead of waiting {int(boot_timeout_s)}s)")
                 from redrsi_serve.diagnostics import terminal_startup_failure
@@ -719,7 +727,9 @@ class EngineLifecycleMixin:
                     raise RuntimeError(f"Engine exited during startup: {err_lines[-1] if err_lines else log_txt[-400:].strip()}")
                 try:
                     _resolve_engine_hook('_http_json', _http_json)(self.port, "/health", timeout=3.0)
-                    if getattr(self, "disable_hot_runtime", False):
+                    if getattr(self, "_vllm_control_enabled", False):
+                        self._verify_vllm_workers()
+                    elif cold:
                         self._hook_supported = False
                     elif self.engine_kind == "sglang":
                         ok, info = self._send_hook_cmd({"action": "ping"}, timeout=5.0)
@@ -727,8 +737,6 @@ class EngineLifecycleMixin:
                         self._hook_supported = self._hook_supported and info.get('generation')==self._generation_id
                         if not self._hook_supported:
                             raise RuntimeError("Health response did not identify this run's resident workers")
-                    elif self._vllm_control_enabled:
-                        self._verify_vllm_workers()
                     restore_prefill_budget()
                     self._server_dirty = False
                     if self.baseline_startup_sec <= 0.0:
@@ -777,7 +785,7 @@ class EngineLifecycleMixin:
         d_env_sub = {
             k: v
             for k, v in env.items()
-            if k.startswith(("PYTHONPATH", "OPEN_RSI_", "SGLANG_", "FLASHINFER_", "NCCL_", "HF_", "TRANSFORMERS_", "TRITON_", "TORCH_", "NO_PROXY", "no_proxy", "LD_LIBRARY_PATH"))
+            if k in CACHE_DIRS or k.startswith(("PYTHONPATH", "OPEN_RSI_", "SGLANG_", "FLASHINFER_", "NCCL_", "HF_", "TRANSFORMERS_", "TRITON_", "TORCH_", "NO_PROXY", "no_proxy", "LD_LIBRARY_PATH"))
         }
         spawner_py = (
             "import os, pathlib, subprocess\n"
@@ -805,7 +813,7 @@ class EngineLifecycleMixin:
         # 3. Wait for both Prefill (`127.0.0.1:9988`) and Decode (`decode_host:9999`) to become healthy in parallel
         pd_boot_timeout_s = (
             max(180.0, min(360.0, self.baseline_startup_sec * 1.35 + 30.0))
-            if self.baseline_startup_sec > 0.0
+            if not cold and self.baseline_startup_sec > 0.0
             else 900.0
         )
         deadline = time.monotonic() + pd_boot_timeout_s
@@ -897,7 +905,7 @@ class EngineLifecycleMixin:
         raise RuntimeError("sglang_router startup timed out")
 
     def stop_server(self, *, keep_weight_cache: bool = False) -> None:
-        if not keep_weight_cache:
+        if not keep_weight_cache and getattr(self, "_weight_cache_procs", None):
             self._stop_weight_cache_daemon()
         # Snapshot descendants before signaling their parents; worker process
         # titles may have erased the inherited environment marker.
@@ -917,47 +925,17 @@ class EngineLifecycleMixin:
                 setattr(self, attr, None)
 
         terminate_owned(self.run_dir, identities=local_owned)
-        # Reap orphaned /dev/shm segments (e.g. torch_*, psm_*, engram_*, vllm_*) left by killed EngineCore workers
-        shm_root = pathlib.Path("/dev/shm")
-        if shm_root.is_dir():
-            open_shm = set()
-            for fd_p in glob.glob("/proc/[0-9]*/fd/*"):
-                with contextlib.suppress(OSError):
-                    tgt = os.readlink(fd_p)
-                    if tgt.startswith("/dev/shm/"):
-                        open_shm.add(tgt)
-            for item in shm_root.iterdir():
-                if str(item) in open_shm:
-                    continue
-                if any(item.name.startswith(pfx) for pfx in ("torch_", "psm_", "engram", "vllm", "nccl", "hccl")):
-                    with contextlib.suppress(OSError):
-                        if item.is_dir():
-                            shutil.rmtree(item, ignore_errors=True)
-                        else:
-                            item.unlink()
+        # Shared memory names are not proof of ownership on a shared GPU host.
+        cold = getattr(self, "disable_hot_runtime", False)
+        if cold:
+            shutil.rmtree(self._generation_cache(), ignore_errors=True)
 
         remote_targets = list(self.peer_hosts) if self.peer_hosts else ([self.decode_host] if self.decode_host else [])
         if remote_targets:
             cleanup = (pathlib.Path(__file__).resolve().parents[1] / "process_ownership.py").read_text()
-            cleanup += (
-                f"\nterminate_owned({str(self.run_dir)!r})\n"
-                "import glob, os, pathlib, shutil\n"
-                "sr = pathlib.Path('/dev/shm')\n"
-                "if sr.is_dir():\n"
-                "    op = set()\n"
-                "    for fp in glob.glob('/proc/[0-9]*/fd/*'):\n"
-                "        try:\n"
-                "            t = os.readlink(fp)\n"
-                "            if t.startswith('/dev/shm/'): op.add(t)\n"
-                "        except OSError: pass\n"
-                "    for it in sr.iterdir():\n"
-                "        if str(it) in op: continue\n"
-                "        if any(it.name.startswith(px) for px in ('torch_', 'psm_', 'engram', 'vllm', 'nccl', 'hccl')):\n"
-                "            try:\n"
-                "                if it.is_dir(): shutil.rmtree(it, ignore_errors=True)\n"
-                "                else: it.unlink()\n"
-                "            except OSError: pass\n"
-            )
+            cleanup += f"\nterminate_owned({str(self.run_dir)!r})\n"
+            if cold:
+                cleanup += f"import shutil\nshutil.rmtree({str(self._generation_cache())!r}, ignore_errors=True)\n"
             def _clean_peer(h: str) -> None:
                 with contextlib.suppress(Exception):
                     self._run_peer_ssh(h, f"{shlex.quote(self.python_bin)} -c {shlex.quote(cleanup)}", timeout=15.0)

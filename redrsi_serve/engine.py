@@ -1,4 +1,4 @@
-"""Universal Weight-Resident RSI Serving Engine (`redrsi_serve.engine`).
+"""Cold-only RSI Serving Engine (`redrsi_serve.engine`).
 
 Composes `ResidentSGLangEngine` from five cohesive runtime mixins under
 `redrsi_serve.runtime` (`workspace`, `lifecycle`, `evaluation`, `hotswap`,
@@ -54,7 +54,7 @@ class ResidentSGLangEngine(
     EngineHotSwapMixin,
     EngineProfilingMixin,
 ):
-    """Manages clean engine git repo(s), single-node or 1P1D/multi-node weight-resident workers, and Sub-20s FastProbe evaluation."""
+    """Manage engine workspaces and cold evaluations on single-node, 1P1D and multi-node deployments."""
 
     peer_hosts: List[str] = []
     decode_host: str = ""
@@ -86,7 +86,7 @@ class ResidentSGLangEngine(
         shared_prefix_tokens: int = 0,
         input_len_buckets: str = "",
         agent_session_spec: str = "",
-        disable_hot_runtime: bool = False,
+        disable_hot_runtime: bool = True,
         skip_runtime_profiling: bool = False,
     ) -> None:
         self.run_dir = run_dir.resolve()
@@ -103,7 +103,7 @@ class ResidentSGLangEngine(
         self.reference_pack = reference_pack
         self.reference_pack_sha256 = ""
         self.strict_measurement = strict_measurement
-        self.resident_prefill_capacity = max(0, int(resident_prefill_capacity))
+        self.resident_prefill_capacity = 0
         self.profile_python_stacks = profile_python_stacks
         self.workload_mode = "offline" if str(workload_mode).strip().lower() == "offline" else "online"
         self.minimal_baseline = bool(minimal_baseline)
@@ -206,9 +206,11 @@ class ResidentSGLangEngine(
         self.accepted_runtime_launch: Dict[str, Any] = {}
         self.accepted_runtime_capabilities: Dict[str, Any] = {}
         self.baseline_startup_sec: float = 0.0
-        self.disable_hot_runtime: bool = bool(disable_hot_runtime)
+        # Retain constructor compatibility for older launchers and retests.
+        # No constructor argument can opt a running search back into hot updates.
+        self.disable_hot_runtime = True
         self.skip_runtime_profiling: bool = bool(skip_runtime_profiling)
-        self.weight_resident_only: bool = False if self.disable_hot_runtime else bool(weight_resident_only)
+        self.weight_resident_only = False
 
         self.golden_acc_inputs: List[Tuple[List[int], int]] = []
         self.golden_acc_tokens: List[List[int]] = []

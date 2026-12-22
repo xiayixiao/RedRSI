@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from redrsi_serve.cold_runtime import resolve_cold
+
 import concurrent.futures
 import json
 import pathlib
@@ -133,7 +135,10 @@ class CentralGPUScheduler:
         now = time.monotonic()
         active = bool(self._active_item is not None and not self._active_item.fut.done())
         idle_sec = now-self._idle_started if self._idle_started is not None else 0.0
-        state = {'policy': 'observed service time with 60s aging; exclusive model validation',
+        policy = ("FIFO cold restarts with exclusive model validation"
+                  if getattr(self.engine, "disable_hot_runtime", False)
+                  else "observed service time with 60s aging; exclusive model validation")
+        state = {'policy': policy,
                  'ready': [{'req_id': x.req.req_id, 'agent_id': x.req.agent_id, 'kind': x.kind,
                             'class': self._cost_key(x), 'wait_sec': round(now-x.queued_at, 3),
                             'estimated_service_sec': round(self._estimated_seconds(x), 3)}
@@ -169,13 +174,14 @@ class CentralGPUScheduler:
         now = time.monotonic()
         if not pending or self._stop_ev.is_set() or now < self._profile_retry_after:
             return
-        if self._last_profile_finished is not None and now-self._last_profile_finished < self.profile_min_interval_sec:
+        cold = getattr(self.engine, "disable_hot_runtime", False)
+        if not cold and self._last_profile_finished is not None and now-self._last_profile_finished < self.profile_min_interval_sec:
             return
         with self._ready_q.mutex:
             has_hot_waiting = any(not x.fut.done() and x.priority < 2 for x in self._ready_q.queue)
         if has_hot_waiting:
             return
-        if now-pending['since'] < self.profile_max_age_sec:
+        if not cold and now-pending['since'] < self.profile_max_age_sec:
             if not self._ready_q.empty() or now-self._last_dispatch_finished < self.profile_idle_grace_sec:
                 return
         # This runs only in the GPU consumer, never alongside validation. Several
@@ -297,6 +303,9 @@ class CentralGPUScheduler:
     def submit_probe(self, agent_id, role, spec):
         from redrsi_serve.operator_probe import validate_spec
         future=concurrent.futures.Future()
+        if getattr(self.engine, "disable_hot_runtime", False):
+            future.set_exception(RuntimeError("Resident operator probes are paused"))
+            return future
         try:
             identity=validate_spec(spec)
         except Exception as exc:
@@ -347,6 +356,9 @@ class CentralGPUScheduler:
             future.set_result(result)
 
     def _next_ready_item(self) -> _QueuedItem:
+        if getattr(self.engine, "disable_hot_runtime", False):
+            # All cold jobs have equal priority. Sequence number is the FIFO tie-breaker.
+            return self._ready_q.get(timeout=1.0)
         items = [self._ready_q.get(timeout=1.0)]
         while True:
             try:
@@ -442,8 +454,11 @@ class CentralGPUScheduler:
             | set(req.prefill_launch_updates or {})
             | set(req.decode_launch_updates or {})
         )
-        hot_channel_ready = bool(getattr(self.engine, "_hook_supported", False) or getattr(self.engine, "_vllm_control_enabled", False))
-        if hasattr(self.engine, "requires_structural_reload"):
+        hot_channel_ready = not cold_only_rt and bool(getattr(self.engine, "_hook_supported", False) or getattr(self.engine, "_vllm_control_enabled", False))
+        if cold_only_rt:
+            resolve_cold(req)
+            is_cold = True
+        elif hasattr(self.engine, "requires_structural_reload"):
             cls_res = classify_engine_modification(
                 req,
                 self.engine.engine_dir,
@@ -675,11 +690,15 @@ class CentralGPUScheduler:
                                                     reject_reason='No effective runtime change after queued rebase')
                     fut.set_result(rec)
                     continue
+                cold_only_rt = getattr(self.engine, "disable_hot_runtime", False)
+                is_direct_mode = getattr(self.team_mgr_ref, "agent_mode", "parallel") == "direct"
                 ok, err_reason, cand_sources = _resolve_acl_verifier()(
                     req,
                     self.engine.engine_dir,
-                    cli_schema=self.board.cli_schema,
-                    weight_resident_only=self.board.weight_resident_only,
+                    cli_schema=None if is_direct_mode else self.board.cli_schema,
+                    bare_direct_mode=is_direct_mode,
+                    cold_only_runtime=cold_only_rt,
+                    weight_resident_only=False if cold_only_rt else self.board.weight_resident_only,
                     engine_internal_only=self.board.engine_internal_only,
                 )
                 if not ok:
@@ -697,7 +716,7 @@ class CentralGPUScheduler:
                     self.board.set_gpu_lock_state(
                         locked=True,
                         holder=req.agent_id,
-                        stage="fast_probe_and_verify",
+                        stage="cold_restart" if cold_only_rt else "fast_probe_and_verify",
                         target_scope=req.target_scope,
                         ready_queue_depth=self._ready_q.qsize(),
                     )

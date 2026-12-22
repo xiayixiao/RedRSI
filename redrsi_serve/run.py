@@ -21,6 +21,7 @@ import time
 from typing import Any, Dict, List, Optional
 
 from redrsi_serve.board import SharedOptimizationBoard
+from redrsi_serve.cold_runtime import EVALUATION_MODE
 from redrsi_serve.bootstrap import initialize_with_recovery
 from redrsi_serve.engine import ResidentSGLangEngine, _resolve_serving_python
 from redrsi_serve.gui import append_control_command, main as gui_main, resolve_board_file
@@ -75,7 +76,6 @@ def _run_controller_foreground(args: argparse.Namespace, run_dir: pathlib.Path) 
 
     init_overrides: Dict[str, Any] = json.loads(args.launch_json) if args.launch_json else {}
     src_arg = pathlib.Path(args.engine_src) if args.engine_src and args.engine_src != "auto" else pathlib.Path("auto")
-    is_non_rsi_control = args.agent_mode in ("direct", "serial")
     is_bare_direct = args.agent_mode == "direct"
     engine = ResidentSGLangEngine(
         run_dir=run_dir,
@@ -94,15 +94,13 @@ def _run_controller_foreground(args: argparse.Namespace, run_dir: pathlib.Path) 
         peer_hosts=getattr(args, "peer_hosts", ""),
         ssh_port=args.ssh_port,
         reference_pack=args.reference_pack,
-        resident_prefill_capacity=0 if is_non_rsi_control else args.resident_prefill_capacity,
         profile_python_stacks=False if is_bare_direct else args.profile_python_stacks,
         workload_mode=args.workload_mode,
-        weight_resident_only=False if is_non_rsi_control else bool(getattr(args, "weight_resident_only", False)),
         minimal_baseline=bool(getattr(args, "minimal_baseline", False)),
         shared_prefix_tokens=int(getattr(args, "shared_prefix_tokens", 0)),
         input_len_buckets=str(getattr(args, "input_len_buckets", "")),
         agent_session_spec=str(getattr(args, "agent_session_spec", "") or ""),
-        disable_hot_runtime=is_non_rsi_control,
+        disable_hot_runtime=True,
         skip_runtime_profiling=is_bare_direct,
     )
     if args.engine_env_json:
@@ -181,12 +179,14 @@ def _run_controller_foreground(args: argparse.Namespace, run_dir: pathlib.Path) 
 
     try:
         if restored:
-            cli_schema = engine.resume_workspace_and_start(board.current_launch, saved_probe_ms=board.best_probe_ms)
+            cli_schema = engine.resume_workspace_and_start(board.current_launch)
+            board.current_launch = dict(engine.launch_cfg)
+            board.best_probe_ms = 0.0
             board.set_environment_metadata(
                 cli_schema,
                 engine.accelerator_profile,
                 engine.model_introspection,
-                weight_resident_only=bool(engine.weight_resident_only and not args.allow_cold_restart),
+                weight_resident_only=False,
                 profiler_report=engine.profiler_report,
             )
         else:
@@ -206,7 +206,7 @@ def _run_controller_foreground(args: argparse.Namespace, run_dir: pathlib.Path) 
                 init_info.get("cli_schema") or {},
                 init_info.get("accelerator_profile") or engine.accelerator_profile,
                 init_info.get("model_introspection") or engine.model_introspection,
-                weight_resident_only=bool(engine.weight_resident_only and not args.allow_cold_restart),
+                weight_resident_only=False,
                 profiler_report=init_info.get("profiler_report") or engine.profiler_report,
             )
             board.set_baseline(
@@ -221,7 +221,7 @@ def _run_controller_foreground(args: argparse.Namespace, run_dir: pathlib.Path) 
             )
             print(
                 f"[RedRSI-Serve] Baseline locked! {init_info['baseline_tok_s']} tok/s "
-                f"(Full={init_info['baseline_ms']}ms, FastProbe={init_info.get('probe_ms')}ms) | "
+                f"(Full={init_info['baseline_ms']}ms) | "
                 f"Introspected files={engine.model_introspection.get('entry_model_files')} | "
                 f"Roofline SOL={init_info['roofline']['sol_max_output_tok_s']} tok/s",
                 flush=True,
@@ -237,6 +237,7 @@ def _run_controller_foreground(args: argparse.Namespace, run_dir: pathlib.Path) 
             print(f"[RedRSI-Serve] Bootstrap-only mode finished cleanly -> {run_dir / 'reference_pack.json'}", flush=True)
             return 0
         (run_dir / "search_protocol.json").write_text(json.dumps({
+            "evaluation_mode": EVALUATION_MODE,
             "search_started_ts": time.time(), "agent_mode": args.agent_mode,
             "engine_internal_only": board.engine_internal_only,
             "reference_pack_sha256": engine.reference_pack_sha256,
@@ -289,7 +290,15 @@ def _run_controller_foreground(args: argparse.Namespace, run_dir: pathlib.Path) 
             engine.request_stop()
         team_mgr.stop_all()
         scheduler.stop(wait=True)
-        if not args.keep_server_alive:
+        recovery_error = None
+        keep_service = args.keep_server_alive and sys.exc_info()[0] is None
+        if keep_service and engine._server_dirty and not engine._stop_requested.is_set():
+            try:
+                engine.ensure_accepted_service()
+            except Exception as exc:
+                recovery_error = exc
+                board.request_failure(f"Failed to restore accepted service: {exc}")
+        if not keep_service or engine._server_dirty or recovery_error is not None:
             engine.stop_server()
             reap_zombie_children()
         if len(board.accepted_ledger) > 0:
@@ -300,6 +309,8 @@ def _run_controller_foreground(args: argparse.Namespace, run_dir: pathlib.Path) 
                 pass
         board.finalize_shutdown()
         owner_lock.close()
+        if recovery_error is not None:
+            raise recovery_error
 
 
 def _spawn_detached_web_server(run_dir: pathlib.Path, runs_root: pathlib.Path, port: int, lang: str = "en") -> Optional[int]:
@@ -346,6 +357,7 @@ def _make_initial_board_snapshot(args: argparse.Namespace) -> Dict[str, Any]:
         "baseline_tok_s": 0.0,
         "current_best_ms": 0.0,
         "current_best_tok_s": 0.0,
+        "evaluation_mode": EVALUATION_MODE,
         "best_probe_ms": 0.0,
         "cumulative_speedup_pct": 0.0,
         "sol_ratio_pct": 0.0,
@@ -377,6 +389,9 @@ def _make_initial_board_snapshot(args: argparse.Namespace) -> Dict[str, Any]:
 
 
 def cmd_start(args: argparse.Namespace) -> int:
+    if args.weight_resident_only or args.resident_prefill_capacity:
+        print("Resident weights and prefill reservation are paused. Omit these options for cold evaluation.", file=sys.stderr)
+        return 2
     ts = time.strftime("%Y%m%d-%H%M%S")
     base_runs = pathlib.Path(args.runs_root)
     if args.resume_dir:
@@ -528,8 +543,8 @@ def cmd_prepare_engine(args: argparse.Namespace) -> int:
     slug = slug_map[args.backend]
     installer = repo_root / "engines" / "hotswap-runtime" / slug / "install_hotswap_engine.sh"
     if not installer.is_file():
-        raise FileNotFoundError(f"Hot-swap installer not found: {installer}")
-    target = pathlib.Path(args.target or f"./workspace/{slug}").resolve()
+        raise FileNotFoundError(f"Engine installer not found: {installer}")
+    target = pathlib.Path(args.target or f"./workspace/{args.backend}-cold").resolve()
     env = os.environ.copy()
     env["TARGET_ENGINE_DIR"] = str(target)
     if args.source_repo:
@@ -625,6 +640,7 @@ def _build_parser() -> argparse.ArgumentParser:
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     p_start = sub.add_parser("start", help="One-click start or resume RSI optimization + Terminal TUI + Web Observatory")
+    p_start.add_argument("--evaluation-mode", choices=[EVALUATION_MODE], default=EVALUATION_MODE, help="Each candidate starts new workers and reloads weights")
     p_start.add_argument("--model", required=True, help="Local model checkpoint directory path")
     p_start.add_argument("--engine-src", default="auto", help="Base-engine git repo path or 'auto' to snapshot active installed package")
     p_start.add_argument("--engine-kind", default="auto", choices=["auto", "sglang", "vllm", "openai"], help="Serving engine backend ('auto' detects from source or installed package)")
@@ -648,12 +664,12 @@ def _build_parser() -> argparse.ArgumentParser:
     p_start.add_argument("--shared-prefix-tokens", type=int, default=0, help="Construct RAG/Agent shared-prefix workload where 60%%+ requests share a common system prompt prefix")
     p_start.add_argument("--input-len-buckets", default="", help="Comma-separated input token length buckets for heterogeneous online traffic (e.g. '1024,2048,3072,4096')")
     p_start.add_argument("--agent-session-spec", default="", help="Optional multi-turn multimodal agent_session benchmark spec ('multimodal_agent' preset or JSON path) optimizing Agent TTFT P90 with locally cached images")
-    p_start.add_argument("--weight-resident-only", action="store_true", help="Explicitly lock search to weight-resident hot swaps only")
+    p_start.add_argument("--weight-resident-only", action="store_true", help="Unavailable during cold evaluation")
     p_start.add_argument("--min-gain-pct", type=float, default=0.35, help="Minimum end-to-end throughput gain percentage required to promote a candidate (default: 0.35)")
     p_start.add_argument("--reference-pack", default="", help="Reuse frozen exact inputs and numerical tolerances; never recalibrate against candidate")
     p_start.add_argument("--engine-env-json", default="", help="Explicit initial native-engine environment overrides")
     p_start.add_argument("--bootstrap-evidence", default="", help="Continue matching failed startup investigation from a prior bootstrap attempt directory")
-    p_start.add_argument("--resident-prefill-capacity", type=int, default=0, help="Experimental native startup capacity envelope; restore active prefill budget before measurement")
+    p_start.add_argument("--resident-prefill-capacity", type=int, default=0, help="Unavailable during cold evaluation")
     p_start.add_argument("--profile-python-stacks", action="store_true", help="Opt-in SGLang CPU stack attribution; hardware profiling remains enabled by default")
     p_start.add_argument("--agent-mode", choices=["parallel", "serial", "direct"], default="parallel", help="Parallel workflow, serial workflow, or same-LLM free direct-goal control; identical evaluator")
     p_start.add_argument("--min-agents", type=int, default=3, help="Minimum parallel specialist floor for dynamic fleet autoscaling")
@@ -663,8 +679,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p_start.add_argument("--sol-stop-ratio", type=float, default=0.95, help="Hardware Roofline Speed-of-Light ratio threshold for early convergence (default: 0.95; 0 disables SOL stop)")
     p_start.add_argument("--max-no-gain", type=int, default=0, help="Stop after N consecutive no-gain GPU evals (0 = unlimited, stop only on Roofline/max-minutes/manual)")
     p_start.add_argument("--max-minutes", type=float, default=0.0, help="Wall-clock optimization budget in minutes after baseline lock (0 = unlimited)")
-    p_start.add_argument("--allow-cold-restart", action="store_true", help="Allow slow cold-restart CLI flags even when model startup >35s")
-    p_start.add_argument("--engine-internal-only", action="store_true", help="Strictly lock optimizations inside inference engine source/kernels (forbid external CLI launch/env flags) for 100%% resident fast eval & out-of-the-box engine.patch delivery")
+    p_start.add_argument("--allow-cold-restart", action="store_true", help="Compatibility flag. Cold restarts are always enabled")
+    p_start.add_argument("--engine-internal-only", action="store_true", help="Strictly lock optimizations inside inference engine source/kernels (forbid external CLI launch/env flags) for out-of-the-box engine.patch delivery")
     p_start.add_argument("--lang", choices=["en", "zh"], default="en", help="UI language: 'en' (default) or 'zh'")
     p_start.add_argument("--web-port", type=int, default=8899, help="Port for auto-started Web Observatory (0 to disable)")
     p_start.add_argument("--no-web", action="store_true", help="Do not auto-start the local Web Observatory")
@@ -694,9 +710,9 @@ def _build_parser() -> argparse.ArgumentParser:
     p_web.add_argument("--local-runs-root", default="./runs", help="Local runs root directory to monitor (default: ./runs)")
     p_web.add_argument("--clusters-json", default="", help="Optional multi-cluster SSH inventory JSON (see examples/clusters.example.json)")
 
-    p_prep = sub.add_parser("prepare-engine", help="One-click clone & patch an RSI-adapted Hot-Swap Base Engine (sglang / vllm / vllm-ascend)")
+    p_prep = sub.add_parser("prepare-engine", help="Prepare an unpatched engine checkout (sglang / vllm / vllm-ascend)")
     p_prep.add_argument("--backend", choices=["sglang", "vllm", "vllm-ascend"], default="sglang", help="Public base engine backend to prepare")
-    p_prep.add_argument("--target", default="", help="Target isolated worktree path (default: ./workspace/<backend>-hotswap)")
+    p_prep.add_argument("--target", default="", help="Target isolated worktree path (default: ./workspace/<backend>-cold)")
     p_prep.add_argument("--source-repo", default="", help="Optional local upstream git checkout to clone from instead of GitHub (offline pods auto-snapshot installed package)")
     p_prep.add_argument("--python-bin", default="", help="Optional Python interpreter path")
 

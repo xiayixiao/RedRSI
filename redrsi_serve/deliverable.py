@@ -92,6 +92,8 @@ def export_out_of_the_box_deliverable(engine: Any, board: Any) -> Dict[str, Any]
     eng_kind = str(getattr(engine, "engine_kind", "sglang") or "sglang")
     entry_mod = "vllm.entrypoints.openai.api_server" if eng_kind == "vllm" else "sglang.launch_server"
     launch_cfg = dict(getattr(engine, "launch_cfg", None) or getattr(board, "current_launch", None) or {})
+    from redrsi_serve.cold_runtime import remove_observer
+    remove_observer(launch_cfg)
     flags_fn = getattr(engine, "_dict_to_cli_flags", None)
     cli_flags = flags_fn(launch_cfg) if callable(flags_fn) else []
     env_exports = "\n".join(

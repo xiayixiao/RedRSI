@@ -162,7 +162,8 @@ def render_terminal_frame(d: Dict[str, Any], lang: str = "en") -> str:
     lines.append(
         f" {C_BOLD}{t['throughput']}:{C_RESET} {base_t:.2f} -> {C_GREEN}{C_BOLD}{best_t:.2f} tok/s ({mult:.2f}x | {gain:+.2f}%){C_RESET}   "
         f"{t['full_batch']}: {d.get('baseline_ms', 0):.0f} -> {d.get('current_best_ms', 0):.0f} ms   "
-        f"{t['fast_probe']}: {d.get('best_probe_ms', 0):.0f} ms"
+        + ("cold_only" if d.get("evaluation_mode") == "cold_only"
+           else f"{t['fast_probe']}: {d.get('best_probe_ms', 0):.0f} ms")
     )
     lines.append(
         f" {C_BOLD}{t['roofline']}:{C_RESET} [{C_GREEN}{bar}{C_RESET}] {C_BOLD}{sol:.1f}%{C_RESET} "

@@ -1,4 +1,4 @@
-"""Multi-Tier In-Place Hot-Swap Routing and Transactional Commit/Rollback Engine."""
+"""Transactional engine evaluation, commit and rollback."""
 
 from __future__ import annotations
 
@@ -45,6 +45,7 @@ from redrsi_serve.engine_taxonomy import (
     classify_engine_modification,
     patch_sglang_source_for_hot_reload,
 )
+from redrsi_serve.cold_runtime import resolve_cold
 from redrsi_serve.measurement import require_complete_measurement
 from redrsi_serve.native_environment import merge_paths, native_environment
 from redrsi_serve.process_ownership import owned_processes, terminate_owned
@@ -74,7 +75,7 @@ from redrsi_serve.workload_observation import observe_sglang_workers
 
 
 class EngineHotSwapMixin:
-    """Routes validated edits across Tier-1/2/3 hot-updates and enforces monotonic git transactions."""
+    """Run transactional cold evaluations and retain the paused legacy paths."""
 
 
     def _has_hot_code_channel(self) -> bool:
@@ -83,6 +84,8 @@ class EngineHotSwapMixin:
         return bool(getattr(self, "_hook_supported", False) or (getattr(self, "engine_kind", "") == "vllm" and getattr(self, "_vllm_control_enabled", False)))
 
     def _send_hook_cmd(self, cmd: Dict[str, Any], timeout: float = 120.0) -> Tuple[bool, Dict[str, Any]]:
+        if getattr(self, "disable_hot_runtime", False):
+            return False, {"error": "Hot runtime is paused"}
         if getattr(self, "engine_kind", "") == "vllm" and getattr(self, "_vllm_control_enabled", False):
             act = str(cmd.get("action") or "")
             resp = self._vllm_control(act, timeout=min(timeout, 65.0), **{k: v for k, v in cmd.items() if k != "action"})
@@ -229,8 +232,15 @@ class EngineHotSwapMixin:
         return cls_res.tier == TIER_COLD_RESTART
 
     def refresh_accepted_runtime_launch(self) -> None:
-        if getattr(self, "disable_hot_runtime", False):
-            self.accepted_runtime_launch = {"single": dict(self.launch_cfg)}
+        cold = getattr(self, "disable_hot_runtime", False)
+        if cold and not self._vllm_control_enabled:
+            if self.decode_host:
+                self.accepted_runtime_launch = {
+                    "prefill": {**self.launch_cfg, **self.prefill_overrides},
+                    "decode": {**self.launch_cfg, **self.decode_overrides},
+                }
+            else:
+                self.accepted_runtime_launch = {"single": dict(self.launch_cfg)}
             self.accepted_runtime_capabilities = {"hot_update": False}
             return
         if self.engine_kind=='vllm' and self._vllm_control_enabled:
@@ -239,7 +249,7 @@ class EngineHotSwapMixin:
             loaded={item['class']:item for worker in workers for item in worker.get('loaded_module_types',[])}
             self.accepted_runtime_capabilities={
                 'workers':[{k:v for k,v in worker.items() if k!='loaded_module_types'} for worker in workers],
-                'loaded_module_types':list(loaded.values()),'hot_update':True}
+                'loaded_module_types':list(loaded.values()),'hot_update':not cold}
             prefer_runtime_cuda_evidence(self.accelerator_profile,[w['cuda_runtime_device'] for w in workers if w.get('cuda_runtime_device')])
             return
         if not self._hook_supported:
@@ -277,6 +287,8 @@ class EngineHotSwapMixin:
             callback(name)
 
     def apply_verify_and_commit_or_revert(self, req, candidate_sources, current_best_ms, min_gain_pct=0.35):
+        if getattr(self, "disable_hot_runtime", False):
+            resolve_cold(req)
         self._phase_name = ""
         self._phase_times = {}
         self._eval_phase("prepare")
@@ -325,8 +337,9 @@ class EngineHotSwapMixin:
             | set(getattr(req, "decode_launch_updates", None) or {})
         )
         env_upd = dict(getattr(req, "env_updates", None) or {})
-        needs_structural_restart = self.requires_structural_reload(req, candidate_sources=sources_map)
-        needs_sched_graph_recapture = (
+        cold = getattr(self, "disable_hot_runtime", False)
+        needs_structural_restart = cold or self.requires_structural_reload(req, candidate_sources=sources_map)
+        needs_sched_graph_recapture = not cold and (
             self._needs_decode_graph_recapture(req, candidate_sources=sources_map)
             if not sources_map
             else any(k in HOT_GRAPH_SCHED_KEYS for k in all_launch_keys)
@@ -343,6 +356,9 @@ class EngineHotSwapMixin:
 
         def _rollback_all(mark_server_dirty: bool = False, revert_hook: bool = True) -> None:
             self._eval_phase("rollback")
+            if cold:
+                self._server_dirty = True
+                self.stop_server()
             if committed_candidate:
                 # Preserve the failed candidate for audit without promoting it
                 # on the accepted branch. CAS protects an externally moved HEAD.
@@ -375,6 +391,11 @@ class EngineHotSwapMixin:
 
         prior_recovery_sec = 0.0
         try:
+            if cold and not self._server_dirty:
+                # A unit test or source edit must never run against live accepted workers.
+                self._eval_phase("stop_previous_generation")
+                self._server_dirty = True
+                self.stop_server()
             self._eval_phase("apply_files_and_unit_test")
 
             for rel_p, new_src in sources_map.items():
@@ -544,9 +565,10 @@ class EngineHotSwapMixin:
 
             # Step 3B: Untimed JIT Warmup (<1s) whenever source/C++ code was swapped so Triton/CuTe/Inductor
             #          PTX->SASS compilation is NEVER charged against the 2.5s FastProbe window!
-            self._eval_phase("untimed_warmup")
+            if not cold:
+                self._eval_phase("untimed_warmup")
             jit_warmup_ms = 0.0
-            if sources_map or req.cuda_extension is not None:
+            if not cold and (sources_map or req.cuda_extension is not None):
                 tw = time.perf_counter()
                 self._run_speed_subset(
                     [self.golden_probe_inputs[0], self.golden_probe_inputs[3]],
@@ -563,8 +585,10 @@ class EngineHotSwapMixin:
                 ok_stats, stats_info = self._send_hook_cmd({"action": "freeze_stats"}, timeout=8.0)
                 if not ok_stats:
                     raise RuntimeError(f"Cannot detach diagnostic counters before measurement: {stats_info}")
-            self._eval_phase("fast_probe")
-            probe_res = self._run_probe_once()
+            probe_res = None
+            if not cold:
+                self._eval_phase("fast_probe")
+                probe_res = self._run_probe_once()
 
             def _gather_eval_telemetry(full_res: Optional[Dict[str, float]] = None) -> Dict[str, Any]:
                 call_counts: Dict[str, int] = {}
@@ -580,25 +604,28 @@ class EngineHotSwapMixin:
                 tel: Dict[str, Any] = {
                     "apply_mode": apply_mode,
                     "accuracy_check": acc_reason,
-                    "jit_warmup_ms": jit_warmup_ms,
-                    "probe_ms": probe_res["latency_ms"],
-                    "best_probe_ms": self.best_probe_ms,
-                    "probe_performance_gate": False,
-                    "probe_scope": "short-input diagnostic; full-workload ranking unqualified",
-                    "probe_tok_s": probe_res["output_tok_s"],
-                    "probe_p50_ms": probe_res.get("e2e_p50_ms", 0.0),
-                    "probe_p95_ms": probe_res.get("e2e_p95_ms", 0.0),
-                    "rebound_symbols": rebound_syms,
-                    "graph_stages_recaptured":graph_stages,
-                    "rebound_call_counts": call_counts,
-                    "eager_probe_call_counts": eager_counts,
-                    "dead_code_warning": (
-                        f"WARNING: Rebound Python symbol(s) {dead_syms} executed 0 times across BOTH graph capture and runtime evaluation (inactive backend / dead branch)!"
-                        if (call_counts and len(dead_syms) == len(call_counts))
-                        else ""
-                    ),
-                    "mem_allocated_gb": mem_gb,
                 }
+                if probe_res is not None:
+                    tel.update({
+                        "jit_warmup_ms": jit_warmup_ms,
+                        "probe_ms": probe_res["latency_ms"],
+                        "best_probe_ms": self.best_probe_ms,
+                        "probe_performance_gate": False,
+                        "probe_scope": "short-input diagnostic; full-workload ranking unqualified",
+                        "probe_tok_s": probe_res["output_tok_s"],
+                        "probe_p50_ms": probe_res.get("e2e_p50_ms", 0.0),
+                        "probe_p95_ms": probe_res.get("e2e_p95_ms", 0.0),
+                        "rebound_symbols": rebound_syms,
+                        "graph_stages_recaptured":graph_stages,
+                        "rebound_call_counts": call_counts,
+                        "eager_probe_call_counts": eager_counts,
+                        "dead_code_warning": (
+                            f"WARNING: Rebound Python symbol(s) {dead_syms} executed 0 times across BOTH graph capture and runtime evaluation (inactive backend / dead branch)!"
+                            if (call_counts and len(dead_syms) == len(call_counts))
+                            else ""
+                        ),
+                        "mem_allocated_gb": mem_gb,
+                    })
                 if full_res is not None:
                     tel.update({
                         "full_ms": full_res["latency_ms"],
@@ -610,7 +637,7 @@ class EngineHotSwapMixin:
                     })
                 return tel
 
-            if probe_res["error_rate"] > float(self.slo_contract["max_error_rate"]):
+            if probe_res is not None and probe_res["error_rate"] > float(self.slo_contract["max_error_rate"]):
                 tel = _gather_eval_telemetry()
                 _rollback_all(mark_server_dirty=needs_structural_restart)
                 return {
@@ -694,7 +721,10 @@ class EngineHotSwapMixin:
                         "eval_telemetry": tel,
                     }
 
-            if needs_structural_restart and wave_res is None and getattr(self, "golden_speed_inputs", None):
+            if cold:
+                self._eval_phase("full_workload_warmup")
+                require_complete_measurement(self._run_speed_once(), "full_workload_warmup")
+            elif needs_structural_restart and wave_res is None and getattr(self, "golden_speed_inputs", None):
                 # Fast 16-token micro-warmup (~2-3s) instead of repeating a 30-60s full benchmark warmup!
                 self._eval_phase('full_workload_warmup')
                 micro_n = min(len(self.golden_speed_inputs), max(8, self.speed_concurrency))
@@ -722,6 +752,8 @@ class EngineHotSwapMixin:
                     "reject_reason": f"SLO violation: error_rate={s1['error_rate']} > 0",
                     "eval_telemetry": tel,
                 }
+            if cold:
+                require_complete_measurement(s1, "full_benchmark")
             cand_ms = s1["latency_ms"]
             cand_tok_s = s1["output_tok_s"]
             threshold_ms = current_best_ms / (1.0 + min_gain_pct / 100.0)
@@ -739,7 +771,7 @@ class EngineHotSwapMixin:
                     if not ok_commit:
                         raise RuntimeError(f"Hot commit was not acknowledged: {info_commit}")
                 self._server_dirty = False
-                if probe_res["latency_ms"] > 0:
+                if probe_res is not None and probe_res["latency_ms"] > 0:
                     self.best_probe_ms = probe_res["latency_ms"]
                 if wave_res is not None and wave_res["latency_ms"] > 0:
                     self.best_wave_ms = min(best_wave, wave_res["latency_ms"]) if best_wave > 0 else wave_res["latency_ms"]
@@ -752,7 +784,7 @@ class EngineHotSwapMixin:
                     "byte_exact_passed": True,
                     "after_ms": cand_ms,
                     "after_tok_s": cand_tok_s,
-                    "probe_ms": self.best_probe_ms,
+                    **({"probe_ms": self.best_probe_ms} if probe_res is not None else {}),
                     "gpu_eval_sec": round(time.monotonic() - t0, 2),
                     "git_commit": commit_sha,
                     "updated_launch": dict(self.launch_cfg),

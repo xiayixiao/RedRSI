@@ -12,18 +12,7 @@ import sys
 from typing import Any, Dict
 
 
-_COLLECTIVE_RPC_ACTIONS = frozenset(
-    {
-        "ping",
-        "operator_probe",
-        "hot_code",
-        "revert",
-        "reset_stats",
-        "freeze_stats",
-        "get_stats",
-        "commit",
-    }
-)
+_COLLECTIVE_RPC_ACTIONS = frozenset({"ping"})
 
 
 async def _call_all(core: Any, method: str, *args: Any) -> Any:

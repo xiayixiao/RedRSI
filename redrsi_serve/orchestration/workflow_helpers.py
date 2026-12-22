@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from redrsi_serve.cold_runtime import legacy_screen_failure
+
 import ast
 import json
 import pathlib
@@ -298,7 +300,7 @@ def summarize_board_breakers_and_ortho(
     file_fail_counts: Dict[str, int] = {}
     for r in rej_list:
         reason = str(r.get("reject_reason") or "")
-        if "Cold-restart rate gate" in reason or "Duplicate patch" in reason:
+        if legacy_screen_failure(r.get("apply_mode"), reason) or "Duplicate patch" in reason:
             continue
         scope = str(r.get("target_scope") or "")
         if scope.startswith("launch::"):
@@ -352,13 +354,7 @@ def launch_implementation_from_investigation(decision, acl):
         keys.update(values)
     if not keys or not keys <= known:
         return None
-    from redrsi_serve.engine_taxonomy import SGLANG_TIER0_HOT_FAST_KEYS, SGLANG_TIER1_HOT_GRAPH_KEYS
-    auto_tier = (
-        "hot_fast"
-        if keys <= SGLANG_TIER0_HOT_FAST_KEYS
-        else ("hot_graph" if keys <= (SGLANG_TIER0_HOT_FAST_KEYS | SGLANG_TIER1_HOT_GRAPH_KEYS) else "cold_restart")
-    )
-    return {"eval_mode": auto_tier, **proposal, "summary": decision["summary"]}
+    return {**proposal, "eval_mode": "cold_restart", "summary": decision["summary"]}
 
 
 def parse_inspect_targets(text: str) -> List[Dict[str, str]]:

@@ -18,6 +18,14 @@
 
 </div>
 
+## Current runtime
+
+This branch runs **cold evaluations only** (`cold_only`) in parallel, serial and direct mode. Candidates that pass CPU checks enter a FIFO device queue. After applicable unit tests, each candidate launches new workers, reloads weights, passes the frozen numerical check and runs an untimed full-workload warmup before the timed benchmark. Rejection stops the candidate and restores the accepted files and configuration. Startup time is recorded separately from inference performance.
+
+Hot updates, in-place graph recapture, resident weights, explicit prefetch, shared compilation caches, FastProbe and MatchedWave are paused. Native startup graph capture remains available. The OS page cache is left intact. Hot-swap figures, logs and speedups below describe earlier experiments. The compatibility flag `--allow-cold-restart` has no effect. Omit `--weight-resident-only` and nonzero `--resident-prefill-capacity`. Start a new run to avoid mixing historical and cold-only baselines.
+
+Run `PYTHONPATH=. python3 -m unittest discover -s checks` for the cold evaluation regression suite.
+
 ---
 
 ## 🔥 What's New
@@ -122,7 +130,7 @@ EOF
 
 #### Step 3: Start Autonomous Optimization (One Command)
 
-`--engine-src auto` (default, works offline/air-gapped) snapshots the pod's installed `sglang` / `vllm` / `vllm-ascend` package into an isolated git worktree under `./runs/<run-id>/engine` (**global `site-packages` is never modified**) and injects RedRSI-Serve's hot-swap hooks automatically:
+`--engine-src auto` (default, works offline/air-gapped) snapshots the pod's installed `sglang` / `vllm` / `vllm-ascend` package into an isolated git worktree under `./runs/<run-id>/engine` (**global `site-packages` is never modified**) and launches native cold workers.
 
 ```bash
 ./redrsi-serve start \
@@ -130,7 +138,7 @@ EOF
   --engine-src auto \
   --engine-kind auto \
   --minimal-baseline \
-  --allow-cold-restart \
+  --evaluation-mode cold_only \
   --max-minutes 30 \
   --daemon
 ```
@@ -140,7 +148,7 @@ EOF
 > - `--minimal-baseline`: Starts from the un-tuned `1.00×` out-of-the-box engine so you can watch end-to-end speedup climb cleanly.
 > - `--max-minutes 30`: Bounded 30-minute run after baseline lock (`0` = run until Roofline convergence or manual `./redrsi-serve stop`).
 > - `--daemon`: Runs detached in background so SSH disconnects never abort optimization (omit `--daemon` in an interactive terminal to attach the live TUI right away).
-> - **Optional standalone engine worktree**: If you prefer preparing a reusable hot-swap checkout first, run `./redrsi-serve prepare-engine --backend sglang --target ./workspace/sglang-hotswap` and pass `--engine-src ./workspace/sglang-hotswap`.
+> - **Optional standalone engine worktree**: If you prefer preparing a reusable unpatched checkout first, run `./redrsi-serve prepare-engine --backend sglang --target ./workspace/sglang-cold` and pass `--engine-src ./workspace/sglang-cold`.
 
 #### Step 4: Monitor Progress, Confirm Success, Evolve & Stop
 
@@ -195,7 +203,7 @@ EOF
 
 All engine artifacts live under [**`engines/`**](./engines/README.md) and strictly follow a **public upstream starting point + clean open-source `*.patch` + bilingual `README.md` / `README_zh.md`** structure:
 
-### 1. RSI-Adapted Hot-Swap Base Engines ([`engines/hotswap-runtime/`](./engines/hotswap-runtime/))
+### 1. Historical hot-swap engines (paused) ([`engines/hotswap-runtime/`](./engines/hotswap-runtime/))
 
 | Engine Package | Public Upstream Base | RSI Hot-Swap & Resident Cache Adaptations | Docs |
 | :--- | :--- | :--- | :---: |

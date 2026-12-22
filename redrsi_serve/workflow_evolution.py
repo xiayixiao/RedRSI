@@ -518,7 +518,7 @@ class WorkflowAndFleetEvolver:
                         {
                             "role": top_role,
                             "agent_id": f"agent_{top_role}_boost",
-                            "mission": f"[GPU-Starvation Boost] Propose a fast orthogonal weight-resident optimization: {top_hint}",
+                            "mission": f"[GPU-Starvation Boost] Propose an independent optimization for cold evaluation: {top_hint}",
                         },
                         reason=f"auto_scale_starvation(no_ready={no_ready_streak:.0f}s,score={top_score})",
                     )

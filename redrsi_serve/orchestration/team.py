@@ -139,7 +139,7 @@ def build_system_prompt_for_role(
     rules: List[str] = [
         "1. STRICT PROFILER-DRIVEN OPTIMIZATION (NO BLIND GUESSING):\n"
         "   - Base EVERY hypothesis strictly on `stage_waterfall` (Prefill vs Decode bottleneck share), `hotspots` (real `[prefill]` & `[decode]` GPU kernels), and `profiler_verified_python_hotpaths` (exact Python `file_path::symbol` verified live in PyTorch Profiler).\n"
-        "   - After each test, inspect `eval_telemetry` (`rebound_call_counts`, `dead_code_warning`, `probe_ms`, `jit_warmup_ms`). NEVER re-touch a function whose `rebound_call_counts == 0`!\n"
+        "   - Each candidate starts fresh workers. Inspect accuracy and full-workload telemetry after each evaluation.\n"
         "2. ATOMIC MULTI-LOCATION PATCH BUNDLE:\n"
         "   - Include ANY number of coordinated source edits (`\"edits\": [{\"file_path\", \"symbol_name\", \"search_code\", \"replace_code\"}, ...]`) "
         "across one or multiple files in your role scope so coupled changes test and commit atomically.\n"
@@ -154,8 +154,7 @@ def build_system_prompt_for_role(
             else ""
         )
         rules.append(
-            "3. LIVE CLI SCHEMA & WEIGHT-RESIDENT PRIORITY (`your_allowed_acl`):\n"
-            "   - STRONGLY PREFER weight-resident source/kernel `\"edits\"` and `hot_resident_launch_keys` (<15s zero-restart evaluation!) over `cold_restart_launch_keys`.\n"
+            "3. LIVE CLI SCHEMA (`your_allowed_acl`):\n"
             "   - Never guess flag names or enum strings; strictly obey boolean types and `choices` in `valid_launch_flags_schema`."
             + stage_note
         )
@@ -191,7 +190,7 @@ def build_system_prompt_for_role(
 
     rules.append(
         f"{len(rules)+1}. FIRST-PRINCIPLES EXECUTION DISCIPLINE:\n"
-        "   - Weight-Resident Runtime Scope: Model weights and `nn.Module.__init__` / `load_weights` have ALREADY executed in memory; editing `__init__` or `load_weights` has ZERO runtime effect. Target per-step/per-batch runtime methods.\n"
+        "   - Each cold restart reruns model initialization and weight loading. Preserve the numerical contract.\n"
         "   - Static Graph Trap: Inside graphed `nn.Module.forward` paths (CUDA Graph / ACLGraph), Python `if` branches run ONLY ONCE at capture (`0` times on replay). Optimize real device kernels/HBM traffic or host code outside static graphs.\n"
         "   - Kanban Coordination: Check `in_flight_claims`, `accepted_optimizations`, and `rejected_blacklist`; never repeat a rejected idea or claim another agent's `target_scope`. Keep `<think>` concise (<500 words)."
     )

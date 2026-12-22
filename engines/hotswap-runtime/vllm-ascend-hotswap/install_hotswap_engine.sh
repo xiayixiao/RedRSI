@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# One-click installer for RSI-Adapted vLLM-Ascend (Huawei Ascend NPU) Hot-Swap Base Engine
+# One-click installer for RSI-Adapted vLLM-Ascend (Huawei Ascend NPU) Base Engine
 # Clones from official public upstream (https://github.com/vllm-project/vllm-ascend.git) or a local SOURCE_ENGINE_REPO
-# into an isolated worktree and applies RedRSI-Serve hot-swap adaptations.
+# into an isolated worktree without runtime patches.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -22,7 +22,7 @@ PYTHON_BIN="${PYTHON_BIN:-$(command -v python3)}"
 if [ -n "${SOURCE_ENGINE_REPO}" ] && [ -d "${SOURCE_ENGINE_REPO}/.git" ]; then
   echo "[1/3] Cloning isolated worktree from local repo ${SOURCE_ENGINE_REPO} -> ${TARGET_ENGINE_DIR} ..."
   rm -rf "${TARGET_ENGINE_DIR}"
-  git clone --shared "${SOURCE_ENGINE_REPO}" "${TARGET_ENGINE_DIR}"
+  git clone --no-local "${SOURCE_ENGINE_REPO}" "${TARGET_ENGINE_DIR}"
 elif command -v timeout >/dev/null 2>&1 && timeout 4 git ls-remote --heads "${UPSTREAM_URL}" >/dev/null 2>&1; then
   echo "[1/3] Cloning public upstream ${UPSTREAM_URL} -> ${TARGET_ENGINE_DIR} ..."
   rm -rf "${TARGET_ENGINE_DIR}"
@@ -56,28 +56,8 @@ print('  Snapshotted installed packages:', copied)
 "
 fi
 
-echo "[2/3] Applying RedRSI-Serve hot-swap runtime adaptations ..."
-if [ "vllm" = "sglang" ]; then
-  PYTHONPATH="${REDRSI_ROOT}:${PYTHONPATH:-}" "${PYTHON_BIN}" -c "
-import pathlib
-from redrsi_serve.engine_taxonomy import patch_sglang_source_for_hot_reload
-res = patch_sglang_source_for_hot_reload(pathlib.Path(r'''${TARGET_ENGINE_DIR}'''))
-print('  Applied AST-verified SGLang hot-reload hooks:', res)
-"
-fi
-
-HOOK_DIR="${TARGET_ENGINE_DIR}/.redrsi_hook_site"
-mkdir -p "${HOOK_DIR}"
-cat > "${HOOK_DIR}/sitecustomize.py" <<'PYEOF'
-import os, sys
-if os.environ.get("OPEN_RSI_V12_HOT_HOOK") == "1":
-    try:
-        import redrsi_serve.sglang_hot_hook  # Registers all-rank ZMQ hot-swap finder
-    except Exception:
-        pass
-PYEOF
-
-echo "[3/3] Ready! Hot-swap engine prepared at: ${TARGET_ENGINE_DIR}"
+echo "[2/3] Keeping native engine sources unchanged (cold only)"
+echo "[3/3] Ready! Cold engine prepared at: ${TARGET_ENGINE_DIR}"
 echo ""
 echo "Run RedRSI-Serve autonomous optimization in one command:"
 echo "  ./redrsi-serve start --model /path/to/model --engine-src ${TARGET_ENGINE_DIR} --engine-kind vllm"

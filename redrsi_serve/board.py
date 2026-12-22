@@ -7,6 +7,8 @@ and are re-exported here for full backward compatibility.
 
 from __future__ import annotations
 
+from redrsi_serve.cold_runtime import EVALUATION_MODE, STARTUP_FLAGS, legacy_screen_failure
+
 import dataclasses
 import json
 import pathlib
@@ -154,6 +156,8 @@ class SharedOptimizationBoard:
             for a in self.accepted_ledger:
                 self._seen_fingerprints[a.fingerprint] = f"already accepted in #{a.seq_id}"
             for r in self.rejected_ledger:
+                if legacy_screen_failure(r.apply_mode, r.reject_reason):
+                    continue
                 if not any(x in r.reject_reason for x in ("Cold-restart rate gate", "Connection refused", "timed out", "System stopped:", "Scheduler error:")):
                     self._seen_fingerprints[r.fingerprint] = f"already rejected in #{r.seq_id}: {r.reject_reason[:80]}"
             for ag in (d.get("agents") or []):
@@ -592,10 +596,7 @@ class SharedOptimizationBoard:
                 weight_resident_only=self.weight_resident_only,
                 engine_internal_only=self.engine_internal_only,
             )
-            hot_keys = [k for k in allowed_keys if k in HOT_RESIDENT_KEY_NAMES]
-            if self.runtime_context.get("execution_capabilities", {}).get("hot_update") is False:
-                hot_keys = []
-            cold_keys = [k for k in allowed_keys if k not in hot_keys]
+            allowed_keys = [k for k in allowed_keys if k not in STARTUP_FLAGS]
             all_py_hot = list((self.profiler_report or {}).get("live_python_hotpaths") or [])
             if requesting_role == "global_coordinator":
                 role_py_hot = all_py_hot[:24]
@@ -605,6 +606,7 @@ class SharedOptimizationBoard:
                     if any(_glob_matches(str(hp.get("file_path") or ""), g) for g in (ROLE_WRITE_ACLS.get(requesting_role, {}).get("allowed_file_globs") or []))
                 ][:14]
             snap_out: Dict[str, Any] = {
+                "evaluation_mode": EVALUATION_MODE,
                 "model_name": self.model_name,
                 "gpu_name": self.gpu_name,
                 "tp_size": self.tp_size,
@@ -650,15 +652,15 @@ class SharedOptimizationBoard:
                         "rebound_call_counts": (r.eval_telemetry or {}).get("rebound_call_counts"),
                     }
                     for r in self.rejected_ledger[-35:]
-                    if "Cold-restart rate gate" not in r.reject_reason
+                    if not legacy_screen_failure(r.apply_mode, r.reject_reason)
                     and "unrecognized arguments: ----" not in r.reject_reason
                 ][-25:],
                 "your_allowed_acl": {
                     "engine_internal_only": self.engine_internal_only,
                     "allow_cuda_cpp_extension": bool(ROLE_WRITE_ACLS.get(requesting_role, {}).get("allow_cuda_ext", False)),
                     "allowed_launch_keys": allowed_keys,
-                    "hot_resident_launch_keys": hot_keys,
-                    "cold_restart_launch_keys": cold_keys,
+                    "hot_resident_launch_keys": [],
+                    "cold_restart_launch_keys": allowed_keys,
                     "supports_1p1d_stage_launch_updates": "1P1D" in self.topology_summary,
                     "valid_launch_flags_schema": {
                         k: self.cli_schema[k] for k in allowed_keys if k in self.cli_schema
@@ -713,6 +715,7 @@ class SharedOptimizationBoard:
             )
             return {
                 "version": "12.4.0",
+                "evaluation_mode": EVALUATION_MODE,
                 "status": self.status,
                 "stop_reason": self.stop_reason,
                 "started_ts": round(self.started_at, 2),

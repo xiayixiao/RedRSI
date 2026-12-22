@@ -45,6 +45,9 @@ from redrsi_serve.engine_taxonomy import (
     classify_engine_modification,
     patch_sglang_source_for_hot_reload,
 )
+from redrsi_serve.cold_runtime import (
+    EVALUATION_MODE, WORKER_EXTENSION, clean_environment, clean_launch, remove_observer, validate_launch_command,
+)
 from redrsi_serve.measurement import require_complete_measurement
 from redrsi_serve.native_environment import merge_paths, native_environment
 from redrsi_serve.process_ownership import owned_processes, terminate_owned
@@ -299,13 +302,11 @@ class EngineWorkspaceMixin:
                 candidates.append(("quantization", "ascend"))
             if is_multimodal:
                 candidates.append(("limit_mm_per_prompt", '{"image":0,"video":0}' if "video" in m_dump_low else '{"image":0}'))
-                candidates.append(("skip_mm_profiling", True))
-            candidates.append(("safetensors_load_strategy", "prefetch"))
             if has_engram:
                 candidates.append(("engram_config", '{"cpu_offload":true,"dp_shared_memory":false,"embedding_across_dp":false}'))
             if self._vllm_control_enabled:
                 candidates.extend([
-                    ('worker_extension_cls','orsi_vllm_worker.RSIWorkerExtension'),
+                    ('worker_extension_cls', WORKER_EXTENSION),
                     ('profiler_config',{'profiler':'torch','torch_profiler_dir':str(self.run_dir/'vllm_profiles'),
                                         'torch_profiler_with_stack':False,'torch_profiler_record_shapes':False,
                                         'ignore_frontend':True}),
@@ -332,7 +333,6 @@ class EngineWorkspaceMixin:
                     ("model_path", str(self.model_path)),
                     ("trust_remote_code", True),
                     ("tp_size", min_tp),
-                    ("weight_loader_prefetch_checkpoints", True),
                     ("enable_metrics", True),
                 ]
             else:
@@ -344,7 +344,6 @@ class EngineWorkspaceMixin:
                     ("trust_remote_code", True),
                     ("tp_size", self.gpu_count),
                     ("mem_fraction_static", 0.85),
-                    ("weight_loader_prefetch_checkpoints", True),
                     ("cuda_graph_backend_prefill", "disabled"),
                     ("chunked_prefill_size", init_chunk),
                     ("max_prefill_tokens", init_chunk),
@@ -375,19 +374,31 @@ class EngineWorkspaceMixin:
         for k, v in candidates:
             if not cli_schema or k in cli_schema or k in ("model_path", "model"):
                 cfg[k] = v
-        cfg.update(self.initial_launch_overrides)
+        overrides = dict(self.initial_launch_overrides)
+        remove_observer(overrides)
+        cfg.update(overrides)
+        if self._vllm_control_enabled and self.skip_runtime_profiling:
+            cfg.pop("profiler_config", None)
+        clean_launch(cfg)
+        if not self._vllm_control_enabled:
+            remove_observer(cfg)
         return cfg
 
     def _install_hot_hook_shim(self) -> None:
         self.hook_dir.mkdir(parents=True, exist_ok=True)
         self.csrc_build_dir.mkdir(parents=True, exist_ok=True)
+        pkg_dir = pathlib.Path(__file__).resolve().parents[1]
         if getattr(self, "disable_hot_runtime", False):
             self._hook_supported = False
             self._vllm_control_enabled = False
             for stale_name in ("sitecustomize.py", "sglang_hot_hook.py", "orsi_operator_probe.py", "orsi_vllm_entrypoint.py", "orsi_vllm_worker.py"):
                 (self.hook_dir / stale_name).unlink(missing_ok=True)
+            # Keep authenticated vLLM inspection, prefix-cache reset and profiling.
+            if self.engine_kind == "vllm" and not self.custom_launch_cmd:
+                shutil.copy2(pkg_dir / "vllm_entrypoint.py", self.hook_dir / "orsi_vllm_entrypoint.py")
+                shutil.copy2(pkg_dir / "vllm_observer.py", self.hook_dir / "orsi_vllm_worker.py")
+                self._vllm_control_enabled = True
             return
-        pkg_dir = pathlib.Path(__file__).resolve().parents[1]
         shutil.copy2(pkg_dir / "operator_probe.py", self.hook_dir / "orsi_operator_probe.py")
         shim_source = (
             "import os, sys\n"
@@ -405,7 +416,7 @@ class EngineWorkspaceMixin:
             if not self.custom_launch_cmd:
                 for name, destination in (
                     ("vllm_entrypoint.py", "orsi_vllm_entrypoint.py"),
-                    ("vllm_worker_extension.py", "orsi_vllm_worker.py"),
+                    ("vllm_observer.py", "orsi_vllm_worker.py"),
                 ):
                     shutil.copy2(pkg_dir / name, self.hook_dir / destination)
                 self._vllm_control_enabled = True
@@ -506,7 +517,8 @@ class EngineWorkspaceMixin:
         cli_schema = self.extract_cli_schema()
         self._cli_schema_cache = dict(cli_schema)
         self.launch_cfg = self._build_default_launch_cfg(cli_schema)
-        self._start_async_checkpoint_page_cache_prewarm()
+        if not self.disable_hot_runtime:
+            self._start_async_checkpoint_page_cache_prewarm()
         self.model_introspection = introspect_model_and_engine(
             self.model_path,
             self.engine_dir,
@@ -526,7 +538,7 @@ class EngineWorkspaceMixin:
         run_dir_disp = getattr(self, "run_dir", ".")
         print(f"[RedRSI-Serve {time.strftime('%H:%M:%S')}] [Init 1/5] Preparing isolated engine workspace & CLI schema...", flush=True)
         cli_schema = self.prepare_workspace()
-        print(f"[RedRSI-Serve {time.strftime('%H:%M:%S')}] [Init 2/5] Starting weight-resident serving workers & capturing device graphs (watch {run_dir_disp}/engine-*.log)...", flush=True)
+        print(f"[RedRSI-Serve {time.strftime('%H:%M:%S')}] [Init 2/5] Cold-starting serving workers & capturing device graphs (watch {run_dir_disp}/engine-*.log)...", flush=True)
         self.start_or_restart_server()
         print(f"[RedRSI-Serve {time.strftime('%H:%M:%S')}] [Init 3/5] Locking frozen golden numerical fidelity reference pack...", flush=True)
         self._lock_verified_golden_reference()
@@ -534,7 +546,7 @@ class EngineWorkspaceMixin:
 
         base_ms=base_tok_s=e2e_p50_ms=None
         if calibrate_performance:
-            print(f"[RedRSI-Serve {time.strftime('%H:%M:%S')}] [Init 4/5] Running warmup + matched FastProbe & Full-Batch 1.00x baseline calibration...", flush=True)
+            print(f"[RedRSI-Serve {time.strftime('%H:%M:%S')}] [Init 4/5] Running full-workload warmup and 1.00x baseline calibration...", flush=True)
             # Persist every reference sample. Warm the exact full workload,
             # not only the short diagnostic shapes, before measuring it.
             baseline_measurements={}
@@ -542,15 +554,7 @@ class EngineWorkspaceMixin:
                 result=call();baseline_measurements[label]=result
                 (self.run_dir/'baseline_measurements.json').write_text(json.dumps(baseline_measurements,indent=2))
                 return require_complete_measurement(result,label)
-            sample('untimed_warmup',lambda:self._run_speed_subset(self.golden_probe_inputs[:8],concurrency=8,max_tokens_override=32))
-            p1 = sample('probe_1',self._run_probe_once)
-            p2 = sample('probe_2',self._run_probe_once)
-            self.best_probe_ms = round((p1["latency_ms"] + p2["latency_ms"]) / 2.0, 2)
             sample('full_untimed_warmup',self._run_speed_once)
-            if getattr(self, "golden_speed_inputs", None) and not getattr(self, "disable_hot_runtime", False):
-                w1 = sample('wave_1', self._run_matched_wave_screen)
-                w2 = sample('wave_2', self._run_matched_wave_screen)
-                self.best_wave_ms = round((w1["latency_ms"] + w2["latency_ms"]) / 2.0, 2)
             m1 = sample('full_1',self._run_speed_once)
             m2 = sample('full_2',self._run_speed_once)
             base_ms = round((m1["latency_ms"] + m2["latency_ms"]) / 2.0, 2)
@@ -589,7 +593,7 @@ class EngineWorkspaceMixin:
             "profiler_report": dict(self.profiler_report),
             "baseline_ms": base_ms,
             "baseline_tok_s": base_tok_s,
-            "probe_ms": self.best_probe_ms,
+            "evaluation_mode": EVALUATION_MODE,
             "e2e_p50_ms": e2e_p50_ms,
             "performance_calibrated":calibrate_performance,
             "slo_contract": dict(self.slo_contract),
@@ -618,7 +622,9 @@ class EngineWorkspaceMixin:
         cli_schema = self.extract_cli_schema()
         self._cli_schema_cache = dict(cli_schema)
         self.launch_cfg = self._build_default_launch_cfg(cli_schema)
-        self._start_async_checkpoint_page_cache_prewarm()
+        if not self.disable_hot_runtime:
+            self._start_async_checkpoint_page_cache_prewarm()
+        observer = {k: self.launch_cfg[k] for k in ("worker_extension_cls", "profiler_config") if k in self.launch_cfg}
         if saved_launch:
             self.launch_cfg.update({k: v for k, v in saved_launch.items() if not str(k).startswith("_")})
         acc_snap = self.engine_dir / "orsi_accepted_launch.json"
@@ -631,6 +637,11 @@ class EngineWorkspaceMixin:
             self.prefill_overrides = dict(st_obj.get("prefill") or {})
             self.decode_overrides = dict(st_obj.get("decode") or {})
             self.env_overrides = {str(k): str(v) for k, v in (st_obj.get("env") or {}).items()}
+        for cfg in (self.launch_cfg, self.prefill_overrides, self.decode_overrides):
+            clean_launch(cfg)
+            remove_observer(cfg)
+        self.launch_cfg.update(observer)
+        clean_environment(self.env_overrides)
         self.model_introspection = introspect_model_and_engine(
             self.model_path,
             self.engine_dir,
@@ -640,17 +651,16 @@ class EngineWorkspaceMixin:
         self._build_deterministic_inputs()
         self.start_or_restart_server()
         self._lock_verified_golden_reference()
-        if saved_probe_ms > 0:
-            self.best_probe_ms = saved_probe_ms
-        else:
-            self.best_probe_ms = self._run_probe_once()["latency_ms"]
+        self.best_probe_ms = 0.0
         self.refresh_accepted_runtime_launch()
-        self.profiler_report = self.collect_fast_profile_detailed()
+        self.profiler_report = {} if self.skip_runtime_profiling else self.collect_fast_profile_detailed()
         return cli_schema
 
     def _launch_module_args(self) -> List[str]:
         if self.custom_launch_cmd:
-            return shlex.split(self.custom_launch_cmd)
+            argv = shlex.split(self.custom_launch_cmd)
+            validate_launch_command(argv)
+            return argv
         if self.engine_kind == "vllm":
             if self._vllm_control_enabled:
                 return [self.python_bin,'-m','orsi_vllm_entrypoint']

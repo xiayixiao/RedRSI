@@ -19,6 +19,14 @@
 
 </div>
 
+## 当前运行模式
+
+本分支仅执行 **冷启动评测**（`cold_only`）。并行、串行和直接模式均保留原有角色和工作流。通过 CPU 预检的候选按就绪顺序独占设备，执行适用的单测后启动新进程并重新加载权重。随后执行固定精度校验、一次不计分的完整负载预热和完整性能评测。拒绝后停止候选服务，恢复源码与配置。后续候选从已接受版本出发。启动耗时单独记录，不计入推理成绩。
+
+已暂停热更新、原地重捕获、权重驻留、主动预读、跨进程编译缓存复用、FastProbe 和 MatchedWave。原生引擎启动时仍可正常捕获计算图。系统页缓存不清空。下文热更新架构图、历史日志和加速数据仅描述旧版实验。旧参数 `--allow-cold-restart` 仅用于兼容，`--weight-resident-only` 和非零 `--resident-prefill-capacity` 不可用。新实验建议使用新目录，避免跟历史基线混算。
+
+运行 `PYTHONPATH=. python3 -m unittest discover -s checks` 可单独验证冷启动路径。
+
 ---
 
 ## 🔥 最新动态
@@ -123,7 +131,7 @@ EOF
 
 #### 第 3 步：一行命令启动自主优化
 
-默认 `--engine-src auto`（离线/内网无外网环境也可用）会自动把 Pod 内已安装的 `sglang` / `vllm` / `vllm-ascend` 源码快照成独立 Git 工作树放到 `./runs/<run-id>/engine`（**绝不修改全局 `site-packages`**），并自动注入三层热更新 Hook：
+默认 `--engine-src auto`（离线/内网无外网环境也可用）会自动把 Pod 内已安装的 `sglang` / `vllm` / `vllm-ascend` 源码快照成独立 Git 工作树放到 `./runs/<run-id>/engine`（**绝不修改全局 `site-packages`**），随后冷启动工作进程。
 
 ```bash
 ./redrsi-serve start \
@@ -131,7 +139,7 @@ EOF
   --engine-src auto \
   --engine-kind auto \
   --minimal-baseline \
-  --allow-cold-restart \
+  --evaluation-mode cold_only \
   --max-minutes 30 \
   --daemon
 ```
@@ -141,7 +149,7 @@ EOF
 > - `--minimal-baseline`：从无调优的原生 `1.00×` 基线起步，方便直观看到端到端无损加速比一路爬升。
 > - `--max-minutes 30`：基线锁定后运行 30 分钟自动优雅收尾（写 `0` 表示一直优化到接近 Roofline 或手动 `./redrsi-serve stop`）。
 > - `--daemon`：后台守护运行，SSH 断开也不会中断优化（若在交互终端里想直接看看板，去掉 `--daemon` 即可）。
-> - **可选：预先构建独立热更新目录**：若想先单独生成可编辑工作树，可执行 `./redrsi-serve prepare-engine --backend sglang --target ./workspace/sglang-hotswap`，再把 `--engine-src` 指向该目录。
+> - **可选：预先构建独立引擎目录**：若想先单独生成可编辑工作树，可执行 `./redrsi-serve prepare-engine --backend sglang --target ./workspace/sglang-cold`，再把 `--engine-src` 指向该目录。
 
 #### 第 4 步：看进度、确认成功、蒸馏经验与停机
 
@@ -196,7 +204,7 @@ EOF
 
 所有引擎资产均位于 [**`engines/`**](./engines/README_zh.md) 目录下，严格仅包含 **公开版上游引擎起点 + 我们的无损 `*.patch` 补丁包 + 中英双语 `README.md` / `README_zh.md` 修改清单**：
 
-### 1. 支持热更新的 RSI 定制基础引擎（[`engines/hotswap-runtime/`](./engines/hotswap-runtime/)）
+### 1. 历史热更新引擎（已暂停）（[`engines/hotswap-runtime/`](./engines/hotswap-runtime/)）
 
 | 基础引擎包 | 公开版上游引擎起点 | 相对公开版引擎的热更新二次开发内容 | 文档 |
 | :--- | :--- | :--- | :---: |

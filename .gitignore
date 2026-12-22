@@ -19,6 +19,8 @@ dist/
 
 # Runtime execution artifacts & JIT caches
 runs/
+/workspace/
+/engines/hotswap-runtime/*/engine_hotswap/
 .redrsi_jit_cache/
 .open_rsi_jit_cache/
 .DS_Store

@@ -3,9 +3,9 @@
 Splits `ResidentSGLangEngine` into six cohesive units:
 - `hardware`   : Accelerator & Python environment discovery + HTTP helpers
 - `workspace`  : Isolated git worktree, peer SSH sync, and CPU precompilation
-- `lifecycle`  : Process launch, IPC weight-cache daemon, and teardown
+- `lifecycle`  : Cold launch, per-generation caches and teardown
 - `evaluation` : Golden lossless verification (Δp) and throughput sweeps
-- `hotswap`    : Tier-1/2/3 hot-swap routing and transactional commit/rollback
+- `hotswap`    : Candidate evaluation and transactional commit/rollback
 - `profiling`  : Stage waterfall and hardware hotspot trace attribution
 """
 

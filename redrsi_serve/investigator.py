@@ -388,8 +388,10 @@ class NativeReActInvestigator:
                     "allowed_sec": round(allowed_sec, 1),
                     "hard_cap_sec": round(budget.hard_sec, 1),
                 },
-                "allowed_tools": list(InvestigationToolbox.ALLOWED_TOOLS),
-                "tool_arguments": InvestigationToolbox.TOOL_ARGUMENTS,
+                "allowed_tools": [name for name in toolbox.ALLOWED_TOOLS
+                                  if toolbox.micro_probe_fn or name != "request_micro_probe"],
+                "tool_arguments": {k: v for k, v in toolbox.TOOL_ARGUMENTS.items()
+                                   if toolbox.micro_probe_fn or k != "request_micro_probe"},
                 "task_notes_md": task_notes.render_markdown(max_items=8),
                 "prior_steps": steps_trace[-6:],
                 "runtime_overview": context,

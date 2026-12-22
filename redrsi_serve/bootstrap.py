@@ -415,7 +415,7 @@ def initialize_with_recovery(engine, llm, board, max_repairs=8, resume_evidence=
                         target_scope='startup_compatibility', hypothesis=proposal.get('hypothesis',''),
                         edits=edits, launch_updates=proposal.get('launch_updates') or {})
                     ok, reason, sources = verify_role_write_acl_and_hygiene(req, engine.engine_dir,
-                        cli_schema=evidence['cli_schema'], startup=True)
+                        cli_schema=evidence['cli_schema'], startup=True, cold_only_runtime=True)
                     if not ok:
                         raise ValueError(reason)
                     validate_bootstrap_preservation(req, engine.engine_dir, sources)
