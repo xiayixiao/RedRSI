@@ -22,7 +22,6 @@ import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
-from redrsi_serve.board import rejection_affects_decisions
 from redrsi_serve.cold_runtime import legacy_screen_failure
 
 READONLY_SPAWN_PATTERNS: Tuple[str, ...] = (
@@ -246,7 +245,7 @@ class WorkflowAndFleetEvolver:
         tel = eval_telemetry or {}
         mode = apply_mode or tel.get("apply_mode") or ""
         with self._lock:
-            if not accepted and not rejection_affects_decisions(mode, reject_reason):
+            if not accepted and legacy_screen_failure(mode, reject_reason, tel):
                 # Retain the old offline diagnostic without publishing a ban, changing
                 # the generation, or charging a failure to the active specialist.
                 counts = tel.get("rebound_call_counts")
@@ -280,7 +279,7 @@ class WorkflowAndFleetEvolver:
                     clue,
                     {"agent_id": agent_id, "role": role, "speedup_pct": speedup_pct, "commit": current_commit},
                 )
-            elif "No effective runtime change" not in (reject_reason or ""):
+            elif not any(t in (reject_reason or "") for t in ("Duplicate patch", "No effective runtime change")):
                 st["consecutive_rejects"] = int(st.get("consecutive_rejects") or 0) + 1
 
             self._persist_unlocked()

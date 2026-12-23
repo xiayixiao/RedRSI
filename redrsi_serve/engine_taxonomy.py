@@ -743,6 +743,57 @@ def verify_submission_eval_tier_contract(
     return True, "ok"
 
 
+def format_engine_optimization_guide(engine_kind: str, acl: Dict[str, Any]) -> str:
+    """Source and dispatch hints from the original guide, independent of evaluation tiers."""
+    allowed = set(acl.get("allowed_launch_keys") or ()) & set(acl.get("valid_launch_flags_schema") or {})
+    if acl.get("engine_internal_only"):
+        allowed.clear()
+
+    def flags(keys: str) -> str:
+        names = [key for key in keys.split() if key in allowed]
+        return " Relevant flags include " + ", ".join(names) + "." if names else ""
+
+    if engine_kind in ("vllm", "vllm-ascend", "vllm_ascend"):
+        return (
+            "### vLLM / vLLM-Ascend optimization guide\n"
+            "- Trace scheduling and dispatch from entrypoints/*, v1/engine/*, v1/core/* and v1/executor/* "
+            "to the active GPU or NPU model runner in v1/worker/* or vllm_ascend/worker/*."
+            + flags("tensor_parallel_size data_parallel_size enable_expert_parallel speculative_config "
+                    "max_num_seqs max_num_batched_tokens compilation_config additional_config") + "\n"
+            "- Inspect gpu_input_batch.py, npu_input_batch.py, v1/sample/*, layers/sampler*, logits_processor*, "
+            "spec_decode/* and eplb/* for input preparation, sampling, speculation and load balancing.\n"
+            "- Follow the actual forward path through models/*, layers/*, attention/*, v1/attention/*, "
+            "distributed/*, ops/* and their vllm_ascend equivalents. Check @CustomOp.register dispatch, "
+            "@triton.jit kernels, native extensions and weight processing after loading.\n"
+            "- Full CUDAGraph / ACLGraph can collapse decode kernels into graph-replay events. "
+            "A small per-op trace share alone cannot exclude an active forward, attention, QSA, GDN, "
+            "MoE, norm or runner bottleneck. Verify the active path against the workload.\n"
+        )
+    if engine_kind == "sglang":
+        return (
+            "### SGLang optimization guide\n"
+            "- Inspect batching, prefill admission, routing and cache use in managers/scheduler.py, "
+            "managers/scheduler_components/*, managers/schedule_batch.py, mem_cache/radix_cache.py, "
+            "mem_cache/memory_pool.py, disaggregation/* and connector/*."
+            + flags("chunked_prefill_size max_prefill_tokens prefill_decode_interval enable_mixed_chunk "
+                    "schedule_policy schedule_conservativeness enable_prefill_delayer prefill_delayer_max_delay_passes "
+                    "prefill_delayer_token_usage_low_watermark stream_interval swa_full_tokens_ratio mamba_track_interval "
+                    "speculative_accept_threshold_single speculative_accept_threshold_acc max_running_requests") + "\n"
+            "- Check forward_extend* and decode dispatch against the actual attention backend, graph batch "
+            "sizes and padding. Trace model_executor/*, models/*, layers/* (attention, MoE, layernorm, "
+            "rotary_embedding, quantization, sampler), distributed/*, speculative/*, @triton.jit and C++/CUDA ops."
+            + flags("cuda_graph_max_bs_decode cuda_graph_bs_decode disable_cuda_graph_padding disable_decode_cuda_graph "
+                    "disable_prefill_cuda_graph cuda_graph_backend_prefill triton_attention_num_kv_splits attention_backend "
+                    "prefill_attention_backend decode_attention_backend linear_attn_backend linear_attn_prefill_backend "
+                    "linear_attn_decode_backend linear_attn_verify_backend") + "\n"
+            "- Trace topology, memory pool sizing and backend initialization through entrypoints/*, "
+            "tokenizer_manager.py, detokenizer_manager.py, __init__ and load_weights."
+            + flags("tp_size dp_size ep_size pp_size quantization moe_runner_backend dsa_prefill_backend "
+                    "dsa_decode_backend speculative_algorithm speculative_num_steps mem_fraction_static page_size") + "\n"
+        )
+    return ""
+
+
 def format_engine_taxonomy_prompt_guide(
     engine_kind: str = "sglang",
     runtime_context: Optional[Dict[str, Any]] = None,

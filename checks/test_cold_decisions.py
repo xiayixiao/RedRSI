@@ -3,6 +3,7 @@ import json
 import pathlib
 import tempfile
 import unittest
+from concurrent.futures import Future
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -69,6 +70,36 @@ class ColdDecisions(unittest.TestCase):
         self.assertEqual(self.engine._run_golden_accuracy.call_count, 3)
         self.assertEqual(self.engine._run_speed_once.call_count, 6)
 
+    def test_direct_rechecks_schema_only_at_rebase_and_keeps_cold_initialization(self):
+        self.fixture.mock_service()
+        self.board.set_cli_schema({"max_num_seqs": {"choices": ["32", "64"]},
+                                   "enable_prefix_caching": {"is_bool": True}, "gpu_memory_utilization": {}})
+        scheduler = self.fixture.scheduler()
+        scheduler.team_mgr_ref = SimpleNamespace(agent_mode="direct")
+        pending = []
+        for updates in ({"max_num_seqs": 33}, {"enable_prefix_caching": "yes"},
+                        {"gpu_memory_utilization": 0.99}, {"nonexistent": 1}):
+            future = Future()
+            scheduler._validate_on_cpu_and_enqueue(self.request(launch_updates=updates), future)
+            self.assertFalse(future.done(), updates)
+            pending.append(future)
+        scheduler.start()
+        for future in pending:
+            rec = future.result(timeout=10)
+            self.assertFalse(rec.accepted)
+            self.assertEqual(rec.apply_mode, "precheck_reject")
+            self.assertTrue(rec.reject_reason)
+        self.engine.start_or_restart_server.assert_not_called()
+        self.assertEqual(self.board.consecutive_gpu_no_gain, 0)
+        req = self.request(edits=self.fixture.req.edits, declared_eval_tier="hot_graph", recapture_decode_graph=True)
+        rec = scheduler.submit(req).result(timeout=10)
+        self.assertTrue(rec.accepted, rec.reject_reason)
+        self.assertEqual(req.resolved_eval_tier, "cold_restart")
+        self.assertFalse(req.recapture_decode_graph)
+        self.engine.start_or_restart_server.assert_called_once()
+        self.engine._run_golden_accuracy.assert_called_once()
+        self.assertEqual(self.engine._run_speed_once.call_count, 2)
+
     def test_ordinary_policy_still_applies_to_remaining_changes(self):
         for extra, expected in (({}, "Empty modification"), ({"max_model_len": 1}, "immutable"),
                                 ({"unknown_option": 1}, "does NOT exist")):
@@ -113,6 +144,42 @@ class ColdDecisions(unittest.TestCase):
 
 
 class ColdMemory(unittest.TestCase):
+    def test_identical_legacy_and_cold_reasons_preserve_the_cold_finding_once(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            attempt = {"accepted": False, "role": "schedule", "target_scope": "batch", "reject_reason": "slow"}
+            (root / "attempts.jsonl").write_text("\n".join(
+                json.dumps({"attempt": {**attempt, "seq_id": seq, "apply_mode": mode}})
+                for seq, mode in enumerate(("hot_sched", "structural_reload"), 1)
+            ))
+            entry = {"scenario_id": "test", "role": "schedule", "target_scope": "batch",
+                     "kind": "negative_boundary", "summary": "[schedule] `batch` rejected: slow"}
+            (root / "scenario_experience.jsonl").write_text((json.dumps(entry) + "\n") * 2)
+            kb = RoleSkillsAndKnowledgeBase(root, root, "test")
+            for _ in range(2):
+                text, _, hits = kb.build_role_context("schedule")
+                self.assertEqual(hits, 1)
+                self.assertEqual(text.count("rejected: slow"), 1)
+
+    def test_legacy_annotations_do_not_hide_ordinary_measurements(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            notes = TaskNotesManager(root)
+            notes.record_round_outcome(round_num=1, outcome_class="CANDIDATE_ADOPTED", hypothesis="layout",
+                                       result_summary="gain (mode=structural_reload, commit=abc)")
+            notes.record_round_outcome(round_num=2, outcome_class="CANDIDATE_REJECTED", hypothesis="dispatch",
+                                       result_summary="Insufficient full-bench speedup | call_counts={'op': 0}")
+            notes.record_round_outcome(round_num=3, outcome_class="CANDIDATE_REJECTED", hypothesis="size",
+                                       result_summary="Insufficient full-bench speedup | WARNING: Rebound Python symbol(s) x")
+            raw = (root / "task_notes.json").read_bytes()
+            view = TaskNotesManager(root).to_dict()
+            self.assertIn("mode=structural_reload", view["confirmed_facts"][0])
+            self.assertEqual([row["reason"] for row in view["falsified_hypotheses"]],
+                             ["Insufficient full-bench speedup"] * 2)
+            self.assertNotIn("call_counts", json.dumps(view))
+            self.assertNotIn("Rebound", json.dumps(view))
+            self.assertEqual((root / "task_notes.json").read_bytes(), raw)
+
     def test_retired_advice_removed_before_truncation_without_discarding_audit(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)

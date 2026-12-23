@@ -41,7 +41,7 @@ class ColdBoardHistory(unittest.TestCase):
     def test_legacy_failures_and_duplicate_chains_are_audit_only(self):
         self.reject(1, "hot_code", "Dead-branch fast reject")
         self.reject(1, "precheck_reject", "Duplicate patch (already rejected in #1: Dead-branch fast reject)")
-        self.reject(2, reason="Runtime exception (rolled back): Engine startup stalled (85s; fast-aborted)")
+        self.reject(2, reason="SLO error in FastProbe: error_rate=1 > 0")
         self.reject(3, reason="MatchedWave Rung-1 screen rejected")
         self.reject(4, "hot_sched", "slower")
         self.reject(5, "hot_cuda_cpp", "failed")
@@ -86,12 +86,99 @@ class ColdBoardHistory(unittest.TestCase):
         with (self.root / "attempts.jsonl").open("a") as rows:
             rows.write('{"attempt":')
         b = self.resume()
-        self.assertIn("already rejected in #1:", b.check_duplicate(self.proposal(1)))
-        self.assertEqual([r["seq_id"] for r in b.full_dict()["rejected_recent"]], [1, 35])
+        self.assertIsNotNone(b.check_duplicate(self.proposal(1)))
+        self.assertEqual([r["seq_id"] for r in b.full_dict()["rejected_recent"]], [1, 2, 35])
+        self.assertEqual(b.agent_live["agent_schedule"]["submissions"], 3)
         self.assertEqual(b.consecutive_gpu_no_gain, 2)
         self.assertEqual(b.agent_live["agent_schedule"]["consecutive_rejects"], 2)
         self.assertEqual(self.reject(35).seq_id, 36)
         self.assertTrue(b.should_stop()[0])
+
+    def test_runtime_timeout_counts_until_resume_but_precheck_timeout_does_not(self):
+        for i, message in enumerate(("timed out", "Connection refused"), 1):
+            self.reject(i, "precheck_reject", message)
+            self.assertIsNone(self.board.check_duplicate(self.proposal(i)))
+            self.reject(i + 10, "structural_reload", message)
+            self.assertIsNotNone(self.board.check_duplicate(self.proposal(i + 10)))
+        self.assertEqual(self.board.consecutive_gpu_no_gain, 2)
+        self.assertEqual(len(self.board.snapshot_for_agent("schedule")["rejected_blacklist"]), 4)
+        # Migrate a previous cold-only snapshot where runtime timeouts were exempt.
+        old = json.loads(self.board.board_file.read_text())
+        old.pop("cold_counter_policy")
+        old["consecutive_gpu_no_gain"] = 0
+        old["agents"][0].update(submissions=0, gpu_evals=0, consecutive_rejects=0)
+        self.board.board_file.write_text(json.dumps(old))
+        b = self.resume()
+        for i in (1, 2, 11, 12):
+            self.assertIsNone(b.check_duplicate(self.proposal(i)))
+        self.assertEqual(b.consecutive_gpu_no_gain, 2)
+        agent = b.full_dict()["agents"][0]
+        self.assertEqual((agent["submissions"], agent["gpu_evals"], agent["consecutive_rejects"]), (2, 2, 2))
+        self.reject(3, reason="Runtime exception (rolled back): Engine startup stalled (85s; fast-aborted)")
+        self.assertTrue(b.should_stop()[0])
+
+    def test_ordinary_rejection_rules_differ_for_counters_ledger_and_summary(self):
+        for i, reason in enumerate(("System stopped: budget", "Scheduler error: lost", "unrecognized arguments: ----")):
+            self.reject(i, reason=reason)
+            self.assertIsNone(self.board.check_duplicate(self.proposal(i)))
+        self.assertEqual(self.board.consecutive_gpu_no_gain, 0)
+        self.assertEqual(self.board.full_dict()["agents"][0]["submissions"], 0)
+        rows = self.board.snapshot_for_agent("schedule")["rejected_blacklist"]
+        self.assertEqual([row["seq_id"] for row in rows], [1, 2])
+        self.assertEqual(set(rows[0]), {"seq_id", "role", "target_scope", "hypothesis", "reject_reason"})
+        self.reject(4, "precheck_reject", "Invalid value for eval_mode in application config")
+        self.reject(4, "precheck_reject", "Duplicate patch (already rejected in #4)")
+        self.assertEqual(self.board.full_dict()["agents"][0]["submissions"], 2)
+        summary = summarize_board_breakers_and_ortho("schedule", self.board.full_dict(), self.root)
+        self.assertEqual(summary["failed_attempt_counts_by_key"], {"max_num_seqs": 4})
+        b = self.resume()
+        self.assertIsNone(b.check_duplicate(self.proposal(0)))
+        self.assertIsNotNone(b.check_duplicate(self.proposal(2)))
+
+    def test_only_duplicates_of_retired_attempts_and_failed_screens_are_filtered(self):
+        self.reject(1, "hot_code", "slower")
+        self.reject(1, "precheck_reject", "Duplicate patch (already rejected in #1: slower)")
+        self.reject(1, "precheck_reject", "Duplicate patch (already rejected in #2)")
+        for i, phase in enumerate(("fast_probe", "matched_wave_screen", "full_benchmark"), 2):
+            self.board.record_attempt(
+                self.proposal(i), accepted=False, apply_mode="structural_reload", reject_reason="SLO violation",
+                eval_telemetry={"probe_ms": 3, "phases_sec": {"fast_probe": 1, phase: 2, "rollback": 1}},
+            )
+        for b in (self.board, self.resume()):
+            self.assertEqual([row["seq_id"] for row in b.full_dict()["rejected_recent"]], [6])
+            self.assertEqual(b.consecutive_gpu_no_gain, 1)
+            self.assertIsNone(b.check_duplicate(self.proposal(1)))
+            self.assertIsNotNone(b.check_duplicate(self.proposal(4)))
+
+    def test_resume_uses_last_thirty_non_retired_failures(self):
+        for i in range(31):
+            self.reject(i, "precheck_reject", "Invalid configuration")
+        self.reject(32, "hot_code", "slower")
+        b = self.resume()
+        self.assertIsNone(b.check_duplicate(self.proposal(0)))
+        self.assertIsNotNone(b.check_duplicate(self.proposal(1)))
+        self.assertEqual(len(b.rejected_ledger), 32)
+        self.assertEqual(b.full_dict()["rejected_count"], 30)
+        self.assertEqual(b.full_dict()["agents"][0]["submissions"], 31)
+
+    def test_migration_does_not_replace_saved_cold_totals_with_a_partial_journal(self):
+        for i in range(32):
+            self.reject(i, "precheck_reject", "Invalid configuration")
+        old = json.loads(self.board.board_file.read_text())
+        old.pop("cold_counter_policy")
+        self.board.board_file.write_text(json.dumps(old))
+        (self.root / "attempts.jsonl").write_text('{"attempt":')
+        b = self.resume()
+        self.assertEqual(b.full_dict()["agents"][0]["submissions"], 32)
+        self.assertEqual(b.full_dict()["rejected_count"], 30)
+
+    def test_evolution_counts_runtime_timeouts_but_not_noop_or_duplicate(self):
+        ev = WorkflowAndFleetEvolver(self.root)
+        for reason in ("timed out", "Connection refused", "Duplicate patch", "No effective runtime change"):
+            ev.record_attempt_outcome(agent_id="a", role="schedule", target_scope="launch::max_num_seqs",
+                                      accepted=False, speedup_pct=0, after_tok_s=None, reject_reason=reason,
+                                      eval_telemetry={}, apply_mode="structural_reload", current_commit="base")
+        self.assertEqual(ev.agent_stats["a"]["consecutive_rejects"], 2)
 
     def test_cold_only_resume_keeps_streak_since_last_acceptance(self):
         self.reject(1)

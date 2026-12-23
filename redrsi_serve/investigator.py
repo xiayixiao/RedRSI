@@ -33,7 +33,7 @@ import subprocess
 import time
 from typing import Any, Callable, Dict, List, Optional, Protocol, Sequence, Tuple
 
-from redrsi_serve.cold_runtime import legacy_rejection_index, retired_advice
+from redrsi_serve.cold_runtime import clean_history_text, legacy_rejection_index, retired_advice
 
 
 SOFT_BUDGET_STEPS = 5
@@ -134,16 +134,17 @@ class TaskNotesManager:
         """Decision view only. Keep the original JSON journal intact for audit."""
         view = dict(self._data)
         # An adopted change is still part of the accepted engine. Drop just its old mode tag.
-        facts = (re.sub(r", mode=hot_\w+", "", fact) for fact in self._data.get("confirmed_facts", []))
+        facts = (clean_history_text(fact) for fact in self._data.get("confirmed_facts", []))
         view["confirmed_facts"] = [fact for fact in facts if not retired_advice(fact)]
         view["open_clues"] = [clue for clue in self._data.get("open_clues", []) if not retired_advice(clue)]
-        for field in ("falsified_hypotheses", "round_journal"):
-            view[field] = [
-                item for item in self._data.get(field, [])
-                if item.get("round") not in self._legacy_rounds
-                and not retired_advice(item.get("hypothesis"))
-                and not retired_advice(item.get("reason") or item.get("result"))
-            ]
+        for field, key in (("falsified_hypotheses", "reason"), ("round_journal", "result")):
+            view[field] = []
+            for item in self._data.get(field, []):
+                if item.get("round") in self._legacy_rounds or retired_advice(item.get("hypothesis")):
+                    continue
+                result = clean_history_text(item.get(key) or "")
+                if not retired_advice(result):
+                    view[field].append({**item, key: result})
         return view
 
     def render_markdown(self, max_items: int = 12) -> str:

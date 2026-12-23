@@ -690,12 +690,12 @@ class CentralGPUScheduler:
                     fut.set_result(rec)
                     continue
                 cold_only_rt = getattr(self.engine, "disable_hot_runtime", False)
-                is_direct_mode = getattr(self.team_mgr_ref, "agent_mode", "parallel") == "direct"
+                # Direct skips schema checks only at submission. Rebase every candidate
+                # against the current engine before acquiring the accelerator.
                 ok, err_reason, cand_sources = _resolve_acl_verifier()(
                     req,
                     self.engine.engine_dir,
-                    cli_schema=None if is_direct_mode else self.board.cli_schema,
-                    bare_direct_mode=is_direct_mode,
+                    cli_schema=self.board.cli_schema,
                     cold_only_runtime=cold_only_rt,
                     weight_resident_only=False if cold_only_rt else self.board.weight_resident_only,
                     engine_internal_only=self.board.engine_internal_only,

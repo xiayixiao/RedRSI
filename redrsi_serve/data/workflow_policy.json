@@ -1,5 +1,5 @@
 {
-  "policy_version": "v12.3-cold-roi",
+  "policy_version": "v12.4-cold-only",
   "steps": [
     "profile",
     "analyze",
@@ -13,8 +13,8 @@
     "Exploit demonstrated gains with new values or coupled changes while marginal returns remain plausible; explore other dimensions when evidence weakens. Orthogonality is a way to avoid simultaneous conflicts, not a requirement to abandon successful directions.",
     "Use current-scenario TaskNotes and the tested ledger. Avoid exact repeated proposals under unchanged conditions. A failure rules out its measured configuration, not an entire knob, source file or optimization family. Temporary infrastructure failures are not negative performance evidence.",
     "Ground hypotheses in live source, effective runtime settings and real hardware profiler evidence. Summed overlapping kernel times or different kernels/message sizes do not establish an achievable end-to-end saving. Validate the changed dispatch and the full workload.",
-    "Use CPU precompilation for discriminating tests when applicable. Consider deployment changes when their expected gain justifies their measured cost. Do not force a cheap ineffective knob just to avoid a restart.",
-    "Keep coupled source/configuration changes atomic and reviewable. Every rejected candidate restores the accepted state. Every accepted optimization passes the frozen numerical, SLO and full-workload performance gates. Numerical checks cover only the fixed reference inputs."
+    "Use CPU precompilation for discriminating tests when applicable. Cold deployment changes remain available when their expected gain justifies their measured cost. Do not force a cheap ineffective knob just to avoid a restart.",
+    "Keep coupled source/configuration changes atomic and reviewable. Every rejected candidate restores the accepted state. Every accepted optimization passes the frozen numerical and performance gates."
   ],
   "coupled_parameter_guards": [
     {

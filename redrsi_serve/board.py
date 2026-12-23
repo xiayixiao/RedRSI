@@ -15,7 +15,7 @@ import time
 from typing import Any, Dict, List, Optional, Tuple
 
 from redrsi_serve.cold_runtime import (
-    EVALUATION_MODE, clean_launch, cold_evaluation_costs, cold_launch_schema, legacy_screen_failure,
+    EVALUATION_MODE, clean_launch, cold_launch_schema, decision_attempt, legacy_screen_failure,
 )
 from redrsi_serve.governance.contracts import (
     ActiveClaim,
@@ -49,14 +49,18 @@ from redrsi_serve.governance.sandbox import (
 # ---------------------------------------------------------------------------
 
 _COUNTERS = ("submissions", "gpu_evals", "accepts", "consecutive_rejects", "dead_path_hits", "win_rate_pct")
+_COLD_COUNTER_POLICY = 2
 
 
-def rejection_affects_decisions(mode: str, reason: str) -> bool:
-    """A duplicate has no independent verdict. Only the original can rule out a retry."""
-    return not legacy_screen_failure(mode, reason) and not any(token in (reason or "") for token in (
-        "Duplicate patch", "unrecognized arguments: ----", "Connection refused", "timed out",
-        "System stopped:", "Scheduler error:",
-    ))
+def _counts_on_board(rec: AttemptRecord) -> bool:
+    """Commit1 live counters and fingerprints. A runtime timeout consumes a GPU trial."""
+    if rec.accepted:
+        return True
+    if any(t in rec.reject_reason for t in ("unrecognized arguments: ----", "System stopped:", "Scheduler error:")):
+        return False
+    return rec.apply_mode != "precheck_reject" or not any(
+        t in rec.reject_reason for t in ("Connection refused", "timed out")
+    )
 
 
 def _count_attempt(agent: Dict[str, Any], rec: AttemptRecord) -> None:
@@ -69,9 +73,9 @@ def _count_attempt(agent: Dict[str, Any], rec: AttemptRecord) -> None:
         agent["consecutive_rejects"] = 0
     else:
         agent["consecutive_rejects"] = int(agent.get("consecutive_rejects") or 0) + 1
-        if (rec.eval_telemetry or {}).get("dead_code_warning"):
+        if rec.apply_mode.startswith("hot_") and (rec.eval_telemetry or {}).get("dead_code_warning"):
             agent["dead_path_hits"] = int(agent.get("dead_path_hits") or 0) + 1
-    agent["win_rate_pct"] = round(100 * int(agent.get("accepts") or 0) / agent["gpu_evals"], 1)
+    agent["win_rate_pct"] = round((int(agent.get("accepts") or 0) / agent["gpu_evals"]) * 100.0, 1)
 
 
 class SharedOptimizationBoard:
@@ -126,6 +130,7 @@ class SharedOptimizationBoard:
         self.accepted_ledger: List[AttemptRecord] = []
         self.rejected_ledger: List[AttemptRecord] = []
         self._decision_rejections: List[AttemptRecord] = []
+        self._retired_rounds: set[int] = set()
         self._cold_counters: Dict[str, Dict[str, Any]] = {}
         self._seen_fingerprints: Dict[str, str] = {}
 
@@ -175,13 +180,24 @@ class SharedOptimizationBoard:
                         continue
         return [records[seq] for seq in sorted(records)]
 
-    def _rebuild_cold_counters(self) -> None:
+    def _index_rejection(self, rec: AttemptRecord) -> bool:
+        """Separate audit-only records before each consumer applies its own policy."""
+        if legacy_screen_failure(rec.apply_mode, rec.reject_reason, rec.eval_telemetry, self._retired_rounds):
+            self._retired_rounds.add(rec.seq_id)
+            return False
+        self._decision_rejections.append(rec)
+        return True
+
+    def _rebuild_cold_counters(self, fleet_events: List[Dict[str, Any]]) -> None:
         """Old aggregate streaks can include a mixture of cold trials and short screens."""
         self.consecutive_gpu_no_gain = 0
         for agent in self.agent_live.values():
             agent.update(dict.fromkeys(_COUNTERS, 0))
+        removed_at = {event.get("agent_id"): event.get("ts") or 0 for event in fleet_events if event.get("op") == "remove"}
         for rec in sorted(self.accepted_ledger + self._decision_rejections, key=lambda r: r.seq_id):
-            if rec.agent_id in self.agent_live:
+            if not _counts_on_board(rec):
+                continue
+            if rec.agent_id in self.agent_live and rec.finished_ts > removed_at.get(rec.agent_id, 0):
                 _count_attempt(self.agent_live[rec.agent_id], rec)
             if rec.accepted:
                 self.consecutive_gpu_no_gain = 0
@@ -214,14 +230,13 @@ class SharedOptimizationBoard:
             self.gpu_lock_live["gpu_busy_total_s"] = float((d.get("gpu_lock") or {}).get("gpu_busy_total_s") or 0.0)
             self.accepted_ledger = [AttemptRecord(**a) for a in (d.get("accepted_ledger") or [])]
             self.rejected_ledger = self._restore_rejections(d.get("rejected_recent") or [])
-            self._decision_rejections = [
-                r for r in self.rejected_ledger if rejection_affects_decisions(r.apply_mode, r.reject_reason)
-            ]
+            self._decision_rejections.clear()
+            self._retired_rounds.clear()
+            for rec in self.rejected_ledger:
+                self._index_rejection(rec)
             all_seqs = [x.seq_id for x in self.accepted_ledger + self.rejected_ledger]
             self._seq = max(all_seqs) if all_seqs else 0
             self._seen_fingerprints.clear()
-            for r in self._decision_rejections:
-                self._seen_fingerprints[r.fingerprint] = f"already rejected in #{r.seq_id}: {r.reject_reason[:80]}"
             for a in self.accepted_ledger:
                 self._seen_fingerprints[a.fingerprint] = f"already accepted in #{a.seq_id}"
             self.agent_live.clear()
@@ -230,12 +245,20 @@ class SharedOptimizationBoard:
                 aid = str(ag.get("agent_id") or "")
                 if aid:
                     self.agent_live[aid] = dict(ag)
-            # Old resumes already wrote evaluation_mode=cold_only, even with mixed counters.
-            # Replay only during migration. A later worker can reuse a retired agent's ID.
-            migrated = d.get("cold_counters_through_seq") == self._seq
-            mixed = len(self.rejected_ledger) != len(self._decision_rejections)
-            if d.get("evaluation_mode") != EVALUATION_MODE or (mixed and not migrated):
-                self._rebuild_cold_counters()
+            # Earlier cold snapshots also excluded ordinary runtime timeouts and duplicates.
+            # Replay once before reducing the decision window. Keep the full audit journal.
+            migrated = (d.get("cold_counter_policy") == _COLD_COUNTER_POLICY
+                        and d.get("cold_counters_through_seq") == self._seq)
+            # A truncated journal alone cannot reconstruct a lifetime count.
+            complete_history = len(all_seqs) == self._seq
+            if not migrated and (self._retired_rounds or (complete_history and d.get("evaluation_mode") == EVALUATION_MODE)):
+                self._rebuild_cold_counters(d.get("fleet_events") or [])
+            self._decision_rejections = self._decision_rejections[-30:]
+            for r in self._decision_rejections:
+                # Commit1 permits retrying connection failures on resume, even if
+                # the original runtime trial was counted before the checkpoint.
+                if not any(t in r.reject_reason for t in ("Connection refused", "timed out", "System stopped:", "Scheduler error:")):
+                    self._seen_fingerprints[r.fingerprint] = f"already rejected in #{r.seq_id}: {r.reject_reason[:80]}"
             self._persist_unlocked()
             return self.baseline_tok_s > 0
 
@@ -520,8 +543,10 @@ class SharedOptimizationBoard:
                     "dead_path_hits": 0,
                 },
             )
-            actionable = accepted or rejection_affects_decisions(apply_mode, rec.reject_reason)
-            if actionable:
+            ag_info.setdefault("win_rate_pct", 0.0)
+            active = accepted or self._index_rejection(rec)
+            counted = active and _counts_on_board(rec)
+            if counted:
                 _count_attempt(ag_info, rec)
                 if req.agent_id in self._cold_counters:
                     _count_attempt(self._cold_counters[req.agent_id], rec)
@@ -544,17 +569,16 @@ class SharedOptimizationBoard:
                 self.consecutive_gpu_no_gain = 0
             else:
                 self.rejected_ledger.append(rec)
-                if actionable:
-                    self._decision_rejections.append(rec)
+                if counted:
                     self._seen_fingerprints[fp] = f"already rejected in #{rec.seq_id}: {rec.reject_reason[:80]}"
-                if actionable and apply_mode != "precheck_reject":
+                if counted and apply_mode != "precheck_reject":
                     self.consecutive_gpu_no_gain += 1
 
             # Preserve every outcome, including failures beyond the TUI's last-30 window.
             with (self.run_dir / "attempts.jsonl").open("a", encoding="utf-8") as journal:
                 journal.write(json.dumps({"attempt": dataclasses.asdict(rec), "request": dataclasses.asdict(req)}, ensure_ascii=False) + "\n")
 
-            if actionable:
+            if active:
                 self._evaluate_stopping_unlocked()
             self._persist_unlocked()
             return rec
@@ -700,18 +724,18 @@ class SharedOptimizationBoard:
                     ('capture_status','profile_error','profile_cleanup','profile_cleanup_error','scope','source_commit') if key in self.profiler_report},
                 "profiler_verified_python_hotpaths": role_py_hot,
                 "in_flight_claims": [dataclasses.asdict(c) for c in self.in_flight_claims.values()],
-                "accepted_optimizations": [dataclasses.asdict(a) for a in self.accepted_ledger[-15:]],
+                "accepted_optimizations": [decision_attempt(dataclasses.asdict(a)) for a in self.accepted_ledger[-15:]],
                 "rejected_blacklist": [
-                    {
+                    decision_attempt({
                         "seq_id": r.seq_id,
                         "role": r.role,
                         "target_scope": r.target_scope,
                         "hypothesis": r.hypothesis,
                         "reject_reason": r.reject_reason,
-                        **cold_evaluation_costs(r.apply_mode, r.gpu_eval_sec, r.eval_telemetry),
-                    }
-                    for r in self._decision_rejections[-25:]
-                ],
+                    })
+                    for r in self._decision_rejections[-35:]
+                    if "unrecognized arguments: ----" not in r.reject_reason
+                ][-25:],
                 "your_allowed_acl": {
                     "engine_internal_only": self.engine_internal_only,
                     "allow_cuda_cpp_extension": bool(ROLE_WRITE_ACLS.get(requesting_role, {}).get("allow_cuda_ext", False)),
@@ -824,6 +848,7 @@ class SharedOptimizationBoard:
         try:
             snapshot = self.full_dict(audit=True)
             snapshot["cold_counters_through_seq"] = self._seq
+            snapshot["cold_counter_policy"] = _COLD_COUNTER_POLICY
             tmp.write_text(json.dumps(snapshot, ensure_ascii=False, indent=2), encoding="utf-8")
             tmp.replace(self.board_file)
         except OSError:

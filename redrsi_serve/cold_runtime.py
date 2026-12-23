@@ -1,6 +1,8 @@
 """Policy shared by cold launches, restored snapshots and candidate validation."""
 
 import json
+import re
+from collections import Counter
 
 EVALUATION_MODE = "cold_only"
 WORKER_EXTENSION = "orsi_vllm_worker.RSIWorkerExtension"
@@ -112,56 +114,99 @@ def validate_launch_command(argv):
         raise ValueError(f"Cold evaluation disallows launch options {sorted(blocked)}")
 
 
-def cold_evaluation_costs(mode, gpu_eval_sec, telemetry):
-    """Only compare elapsed times from evaluations without a legacy fast path."""
-    if mode not in {"structural_reload", "cold_restart"}:
-        return {}
-    telemetry = telemetry or {}
-    phases = telemetry.get("phases_sec") or {}
-    if (not isinstance(phases, dict) or "probe_ms" in telemetry or "wave_ms" in telemetry
-            or any(p in phases for p in ("hot_apply", "fast_probe", "matched_wave_screen", "wave_untimed_warmup"))):
-        return {}
-    costs = {k: telemetry[k] for k in ("queue_wait_sec", "cpu_precheck_sec") if k in telemetry}
-    if gpu_eval_sec:
-        costs["gpu_eval_sec"] = gpu_eval_sec
-    if phases:
-        costs["phases_sec"] = {
-            k: v for k, v in phases.items() if k in {
-                "prepare", "stop_previous_generation", "apply_files_and_unit_test",
-                "recover_accepted_service", "cold_restart", "accuracy", "full_workload_warmup",
-                "full_benchmark", "commit", "rollback",
-            }
-        }
-    return costs
+_RETIRED_MODES = {"hot_code", "hot_sched", "hot_cuda_cpp", "hot_graph", "hot_fast", "probe_reject",
+                  "fast_probe", "matched_wave_screen"}
+_SCREEN_PHASES = {"untimed_warmup", "fast_probe", "matched_wave_screen", "wave_untimed_warmup"}
+_RETIRED_PHASES = _SCREEN_PHASES | {"hot_apply"}
+_RETIRED_MEASUREMENTS = {
+    "jit_warmup_ms", "best_probe_ms", "best_wave_ms", "rebound_symbols", "graph_stages_recaptured",
+    "rebound_call_counts", "eager_probe_call_counts", "dead_code_warning", "recapture_decode_graph",
+    "hot_update", "graph_recapture",
+}
 
 
-def legacy_screen_failure(mode, reason):
-    """Keep retired screens and derivative rejections out of cold decision memory."""
-    if mode in {"hot_code", "hot_sched", "hot_cuda_cpp", "hot_graph", "hot_fast", "probe_reject"}:
+def legacy_screen_failure(mode, reason, telemetry=None, retired_rounds=()):
+    """Identify the cause of an obsolete verdict, independently of retry/counting rules."""
+    tel = telemetry or {}
+    if mode in _RETIRED_MODES or tel.get("apply_mode") in _RETIRED_MODES:
         return True
     message = (reason or "").lower()
-    return any(text in message for text in (
-        "fast-eval", "weight-resident", "eval_mode", "hot code swap", "matchedwave",
-        "cold-restart rate gate", "hot_graph", "hot_fast", "fastprobe", "hot_code",
-        "hot_sched", "hot_cuda_cpp", "hot sched update", "hot module deletion",
-        "dead-branch fast reject", "fast-aborted", "duplicate patch",
-        "cold evaluation protects startup and cache settings",
+    duplicate = re.match(r"duplicate patch \(already rejected in #(\d+)", message)
+    if duplicate and int(duplicate[1]) in retired_rounds:
+        return True
+
+    # A historic cold trial could pass the screens and fail the full workload.
+    phases = tel.get("phases_sec") if isinstance(tel.get("phases_sec"), dict) else {}
+    if ("full_benchmark" in phases or "full_workload_warmup" in phases
+            or "full_ms" in tel or tel.get("measurement_scope") == "full_workload"
+            or message.startswith("insufficient full-bench speedup")):
+        return False
+    if _SCREEN_PHASES.intersection(phases) or ("hot_apply" in phases and "cold_restart" not in phases):
+        return True
+    return message.startswith(("fastprobe ", "matchedwave ")) or any(text in message for text in (
+        "fast-eval enforcement", "fast-eval role boundary", "weight-resident fast-iteration",
+        "cpu hygiene gate: weight-resident", "hot commit was not acknowledged",
+        "engine tier mismatch", "submission contract violation: missing `eval_mode",
+        "submission contract violation: invalid `eval_mode", "cold-restart rate gate",
+        "hot code swap failed", "hot sched update failed", "hot module deletion/replacement",
+        "dead-branch fast reject", "evolved dead-symbol guardrail", "slo error in fastprobe",
+        "fastprobe rejected", "fastprobe failed", "matchedwave rung-", "matchedwave screen",
     ))
+
+
+def decision_telemetry(telemetry):
+    """Keep cold telemetry in its original shape, leaving the journal untouched."""
+    result = {}
+    for key, value in (telemetry or {}).items():
+        if key in _RETIRED_MEASUREMENTS or key.startswith(("probe_", "wave_")):
+            continue
+        if key in ("apply_mode", "eval_mode", "declared_eval_tier", "resolved_eval_tier") and value in _RETIRED_MODES:
+            continue
+        if key == "phases_sec" and isinstance(value, dict):
+            value = {phase: sec for phase, sec in value.items() if phase not in _RETIRED_PHASES}
+        result[key] = value
+    return result
+
+
+def decision_attempt(row):
+    """Present the original accepted record or compact rejection without obsolete advice."""
+    evidence = dict(row)
+    for key in ("hypothesis", "target_scope", "reject_reason"):
+        if key in evidence:
+            text = clean_history_text(evidence[key] or "")
+            evidence[key] = "" if retired_advice(text) else text
+    if "eval_telemetry" not in row:
+        return evidence
+    tel = row.get("eval_telemetry") or {}
+    if row.get("apply_mode") in _RETIRED_MODES:
+        evidence.pop("apply_mode", None)
+    phases = tel.get("phases_sec") if isinstance(tel.get("phases_sec"), dict) else {}
+    if ("apply_mode" not in evidence or "probe_ms" in tel or "wave_ms" in tel or _RETIRED_PHASES.intersection(phases)):
+        # The aggregate includes work that no longer runs. Independent timings remain useful.
+        evidence.pop("gpu_eval_sec", None)
+    evidence["eval_telemetry"] = decision_telemetry(tel)
+    return evidence
+
+
+def clean_history_text(text):
+    """Strip obsolete annotations appended to otherwise useful Commit1 notes."""
+    text = re.sub(r", mode=hot_\w+", "", text)
+    return text.partition(" | call_counts=")[0].partition(" | WARNING: Rebound Python symbol")[0]
 
 
 def retired_advice(text):
     """Old free-text notes can carry instructions even without an attempt ID."""
     message = str(text or "").lower()
     return legacy_screen_failure("", message) or any(term in message for term in (
-        "hot-swap", "hot swap", "resident operator", "request_micro_probe",
-        "graph recapture", "recapture_decode_graph", "weight_cache_mode",
+        "hot-swap", "hot swap", "resident operator", "request_micro_probe", "weight-resident",
+        "graph recapture", "recapture_decode_graph", "weight_cache_mode", "fastprobe", "matchedwave",
         "热更新", "热替换", "快速筛选",
-    ))
+    )) or any(mode in message for mode in _RETIRED_MODES)
 
 
 def legacy_rejection_index(run_dir):
-    """Join old notes to the journal. Earlier KB entries lack mode and round fields."""
-    rounds, summaries = set(), set()
+    """Join old notes to the journal. Bound ambiguous KB summaries by real non-screen failures."""
+    rounds, retired, ordinary = set(), set(), Counter()
     journal = run_dir / "attempts.jsonl"
     if journal.is_file():
         with journal.open(encoding="utf-8", errors="replace") as rows:
@@ -171,9 +216,12 @@ def legacy_rejection_index(run_dir):
                     if not isinstance(attempt, dict) or attempt.get("accepted"):
                         continue
                     reason = str(attempt.get("reject_reason") or "")
-                    if legacy_screen_failure(attempt.get("apply_mode"), reason):
+                    key = (attempt.get("role"), attempt.get("target_scope"), reason[:150])
+                    if legacy_screen_failure(attempt.get("apply_mode"), reason, attempt.get("eval_telemetry"), rounds):
                         rounds.add(attempt["seq_id"])
-                        summaries.add((attempt.get("role"), attempt.get("target_scope"), reason[:150]))
+                        retired.add(key)
+                    else:
+                        ordinary[key] += 1
                 except (KeyError, TypeError, ValueError):
                     continue  # A partially appended row must not prevent resume.
-    return rounds, summaries
+    return rounds, {key: ordinary[key] for key in retired}

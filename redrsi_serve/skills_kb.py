@@ -16,7 +16,7 @@ import threading
 import time
 from typing import Any, Dict, List, Tuple
 
-from redrsi_serve.cold_runtime import EVALUATION_MODE, legacy_rejection_index, retired_advice
+from redrsi_serve.cold_runtime import EVALUATION_MODE, clean_history_text, legacy_rejection_index, retired_advice
 
 
 def compute_scenario_id(
@@ -44,7 +44,7 @@ class RoleSkillsAndKnowledgeBase:
         self.scenario_id = scenario_id or "local_run"
         self.enable_external_skills = enable_external_skills
         self.run_kb_file = run_dir / "scenario_experience.jsonl"
-        _, self._legacy_rejections = legacy_rejection_index(run_dir)
+        _, self._legacy_summary_limits = legacy_rejection_index(run_dir)
         self._lock = threading.Lock()
 
     def build_role_context(self, role: str, model_name: str = "") -> Tuple[str, List[str], int]:
@@ -68,6 +68,7 @@ class RoleSkillsAndKnowledgeBase:
                     entries.append(obj)
 
         bullets: List[str] = []
+        remaining = self._legacy_summary_limits.copy()
         for entry in reversed(entries):
             e_role = str(entry.get("role") or "")
             kind = str(entry.get("kind") or "")
@@ -76,11 +77,16 @@ class RoleSkillsAndKnowledgeBase:
             if kind == "negative_boundary" and e_role and e_role != role:
                 continue
             summary = str(entry.get("summary") or "").strip()
+            # Commit1 KB rows have no mode or attempt ID. A cold trial and a retired
+            # trial can share the same role, scope and truncated reason.
+            if kind == "negative_boundary":
+                key = (e_role, entry.get("target_scope"), summary.partition(" rejected: ")[2])
+                if key in remaining:
+                    if remaining[key] <= 0 and entry.get("evaluation_mode") != EVALUATION_MODE:
+                        continue
+                    remaining[key] -= 1
+            summary = clean_history_text(summary)
             if not summary or retired_advice(summary):
-                continue
-            if (kind == "negative_boundary" and entry.get("evaluation_mode") != EVALUATION_MODE
-                    and (e_role, entry.get("target_scope"), summary.partition(" rejected: ")[2])
-                    in self._legacy_rejections):
                 continue
             tag = f"+{float(gain):.2f}% ADOPTED" if (gain is not None and float(gain) > 0) else "NEGATIVE_BOUNDARY"
             bullets.append(f"- [{tag}] {summary[:220]}")

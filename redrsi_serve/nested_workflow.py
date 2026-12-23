@@ -7,8 +7,6 @@ backward compatibility.
 
 from __future__ import annotations
 
-from redrsi_serve.cold_runtime import cold_evaluation_costs, resolve_cold, retired_advice
-
 import ast
 import concurrent.futures
 import json
@@ -31,9 +29,10 @@ from redrsi_serve.board import (
     SharedOptimizationBoard,
     _glob_matches,
     is_foreign_or_unused_file,
-    rejection_affects_decisions,
     verify_role_write_acl_and_hygiene,
 )
+from redrsi_serve.cold_runtime import clean_history_text, decision_telemetry, legacy_screen_failure, resolve_cold
+from redrsi_serve.engine_taxonomy import format_engine_optimization_guide
 from redrsi_serve.fast_screen import validate_topology_memory_coupling
 from redrsi_serve.investigator import (
     InvestigationBudget,
@@ -57,55 +56,22 @@ from redrsi_serve.orchestration.workflow_helpers import (
 from redrsi_serve.stagnation_doctor import run_stagnation_doctor as run_deepseek_stagnation_doctor
 
 
-_EVALUATION_RULE = (
-    "The controller uses cold_restart for every candidate. Fresh workers initialize the model and load weights. "
-    "Never reject or deprioritize a candidate solely because it requires a restart. "
-    "Choose the highest-ROI lossless optimization under the frozen numerical and SLO constraints. "
-    "Startup and warmup count toward the exploration budget and are excluded from the full-workload inference score."
-)
-
-
 def _runtime_evidence(context: Dict[str, Any]) -> Dict[str, Any]:
     """Keep the measured configuration, worker inspection and queue state in the model context."""
+    def active_capabilities(value):
+        # Historical snapshots can nest worker capabilities under prefill/decode stages.
+        if isinstance(value, dict):
+            return {k: active_capabilities(v) for k, v in value.items()
+                    if k not in {"hot_update", "graph_recapture", "recapture_decode_graph"}}
+        if isinstance(value, list):
+            return [active_capabilities(item) for item in value]
+        return value
+
     runtime = dict(context)
     runtime.pop("resident_buffer_rows", None)
-    capabilities = dict(runtime.get("execution_capabilities") or {})
-    capabilities.pop("hot_update", None)
-    capabilities.pop("graph_recapture", None)
-    if "workers" in capabilities:
-        workers = []
-        for item in capabilities["workers"]:
-            worker = dict(item)
-            worker["capabilities"] = {k: v for k, v in (item.get("capabilities") or {}).items()
-                                      if k not in {"hot_update", "graph_recapture"}}
-            workers.append(worker)
-        capabilities["workers"] = workers
-    runtime["execution_capabilities"] = capabilities
+    if "execution_capabilities" in runtime:
+        runtime["execution_capabilities"] = active_capabilities(runtime["execution_capabilities"])
     return runtime
-
-
-def _measurement_evidence(telemetry: Dict[str, Any]) -> Dict[str, Any]:
-    """Separate accuracy, workload results and diagnostics from historical evaluator telemetry."""
-    return {key: value for key, value in telemetry.items()
-            if key.startswith("full_") or key in {
-                "accuracy_check", "measurement_scope", "best_full_ms", "worker_observation", "diagnostics",
-                "native_preflight", "rollback_error", "recovery_required",
-            }}
-
-
-def _attempt_evidence(row: Dict[str, Any]) -> Dict[str, Any]:
-    """An accepted change and its measurements remain useful after its evaluation method retires."""
-    evidence = {k: v for k, v in row.items() if k not in {"apply_mode", "rebound_call_counts"}}
-    for key in ("hypothesis", "target_scope", "reject_reason"):
-        if retired_advice(evidence.get(key)):
-            evidence.pop(key, None)
-    if "eval_telemetry" in row:
-        # Accepted rows carry raw timings. Rejected rows are compacted by the board.
-        telemetry = row["eval_telemetry"] or {}
-        gpu_eval_sec = evidence.pop("gpu_eval_sec", None)
-        evidence.update(cold_evaluation_costs(row.get("apply_mode"), gpu_eval_sec, telemetry))
-        evidence["eval_telemetry"] = _measurement_evidence(telemetry)
-    return evidence
 
 
 class ParallelNestedWorkflowRunner:
@@ -459,7 +425,7 @@ class ParallelNestedWorkflowRunner:
                             "launch_overrides": {},
                             "changed_files": [r.get("target_scope")],
                             "summary": r.get("hypothesis"),
-                            "judge": {"reason": r.get("reject_reason")},
+                            "judge": {"reason": clean_history_text(r.get("reject_reason") or "")},
                         }
                         for r in (board_full.get("rejected_recent") or [])[-6:]
                     ],
@@ -550,14 +516,13 @@ class ParallelNestedWorkflowRunner:
                 "seed_candidate_files_in_your_scope": seed_files,
                 "premounted_hot_source_windows": premounted_hot_sources,
                 "engine_internal_only": bool(self.board.engine_internal_only),
-                "your_allowed_acl": acl_info,
+                "your_allowed_acl": {key: acl_info.get(key) for key in (
+                    "engine_internal_only", "allowed_launch_keys", "supports_1p1d_stage_launch_updates",
+                    "allowed_file_globs", "valid_launch_flags_schema",
+                )},
                 "in_flight_claims_by_peers": snap.get("in_flight_claims"),
-                "accepted_optimizations": [
-                    _attempt_evidence(row) for row in (snap.get("accepted_optimizations") or [])[-8:]
-                ],
-                "harmful_and_tested_ledger": [
-                    _attempt_evidence(row) for row in (snap.get("rejected_blacklist") or [])[-18:]
-                ],
+                "accepted_optimizations": (snap.get("accepted_optimizations") or [])[-8:],
+                "harmful_and_tested_ledger": (snap.get("rejected_blacklist") or [])[-18:],
                 "last_round_feedback": self.last_feedback,
             }
             if self.doctor_directive:
@@ -610,11 +575,8 @@ class ParallelNestedWorkflowRunner:
                     if self.board.engine_internal_only
                     else ""
                 )
-                # A complete launch proposal may skip the later Analyze call.
-                ranking_rule = next(iter(self.policy.get("coarse_to_fine_rules") or []), "")
                 inv_user = (
                     f"## Specialist Role `{self.role}` Investigation Context\n"
-                    f"{_EVALUATION_RULE}\n{ranking_rule}\n"
                     f"```json\n{json.dumps(step_ctx, ensure_ascii=False, indent=2)}\n```\n\n"
                     "Use read-only tools (`read_file_range`, `search_codebase`, `inspect_runtime_state`, `check_python_syntax`) "
                     "to inspect real engine files in your scope (`seed_candidate_files_in_your_scope` / `allowed_file_globs`) "
@@ -674,10 +636,14 @@ class ParallelNestedWorkflowRunner:
             )
             imp_sys = (
                 f"You are RedRSI-Serve Specialist `{self.agent_id}` (role=`{self.role}`) executing Workflow Step 3/6: Implement. "
-                f"{_EVALUATION_RULE} "
                 "Output a single executable JSON object only."
             )
 
+            engine_guide = (
+                "The controller starts fresh workers and reloads weights for each candidate. "
+                "Startup and warmup use search time and are excluded from the full-workload inference score.\n\n"
+                + format_engine_optimization_guide(getattr(eng, "engine_kind", None) or "sglang", acl_info)
+            )
             launch_impl = launch_implementation_from_investigation(inv_report.get("decision"), acl_info)
             if launch_impl is not None and not self.board.engine_internal_only:
                 analyze_out = {**launch_impl, "execution_path": "schema_known_launch_from_investigation"}
@@ -715,6 +681,7 @@ class ParallelNestedWorkflowRunner:
                 fused_user = (
                     f"{scenario_ctx + chr(10) + chr(10) if scenario_ctx else ''}"
                     f"## Coarse-to-Fine & Evolved Guardrails (Gen {wf_cfg['generation']})\n{rules_txt}\n{warns_txt}{coord_analyze_extra}\n\n"
+                    f"{engine_guide}\n"
                     f"## Investigation Decision\n```json\n{json.dumps(dec_obj, ensure_ascii=False, indent=2)}\n```\n\n"
                     f"## Shared Persistent Task Notes\n{self.task_notes.render_markdown(max_items=6)}\n\n"
                     f"## Runtime & Profiler Context\n```json\n{json.dumps(slim_overview, ensure_ascii=False, indent=2)}\n```\n\n"
@@ -755,7 +722,6 @@ class ParallelNestedWorkflowRunner:
                 )
                 analyze_sys = (
                     f"You are RedRSI-Serve Specialist `{self.agent_id}` (role=`{self.role}`) executing Workflow Step 2/6: Analyze. "
-                    f"{_EVALUATION_RULE} "
                     "Output a single JSON object."
                 )
                 slim_overview = {k: v for k, v in runtime_overview.items() if k != "premounted_hot_source_windows"}
@@ -810,6 +776,7 @@ class ParallelNestedWorkflowRunner:
                 )
                 imp_user = (
                     f"## Step 2 Analyze Decision\n```json\n{json.dumps(analyze_out, ensure_ascii=False, indent=2)}\n```\n\n"
+                    f"{engine_guide}\n"
                     f"## Shared Persistent Task Notes\n{self.task_notes.render_markdown(max_items=8)}\n\n"
                     f"## Your Role ACL & Exact Valid Launch Flags Schema\n"
                     f"```json\n{json.dumps(acl_info, ensure_ascii=False, indent=2)}\n```\n\n"
@@ -962,12 +929,10 @@ class ParallelNestedWorkflowRunner:
             # =================================================================
             # STEP 6/6: DECIDE & PERSIST SHARED TASK NOTES
             # =================================================================
-            feedback = _measurement_evidence(rec.eval_telemetry or {})
-            feedback.update(cold_evaluation_costs(rec.apply_mode, rec.gpu_eval_sec, rec.eval_telemetry))
-            tel_str = json.dumps(feedback, ensure_ascii=False)
+            if not rec.accepted and legacy_screen_failure(rec.apply_mode, rec.reject_reason, rec.eval_telemetry):
+                return
+            tel_str = json.dumps(decision_telemetry(rec.eval_telemetry), ensure_ascii=False)
             fleet_str = f" | Fleet autoscaling: {fleet_notes}" if fleet_notes else ""
-            is_transient_rej = not rec.accepted and not rejection_affects_decisions(
-                rec.apply_mode, rec.reject_reason)
 
             if rec.accepted:
                 self.consecutive_gpu_non_adopt = 0
@@ -977,7 +942,7 @@ class ParallelNestedWorkflowRunner:
                     round_num=rec.seq_id,
                     outcome_class="CANDIDATE_ADOPTED",
                     hypothesis=f"[{self.role}] `{rec.target_scope}`: {rec.hypothesis}",
-                    result_summary=f"{rec.after_tok_s} tok/s ({rec.speedup_pct:+.2f}%, commit={rec.git_commit})",
+                    result_summary=f"{rec.after_tok_s} tok/s ({rec.speedup_pct:+.2f}%, mode={rec.apply_mode}, commit={rec.git_commit})",
                 )
                 if self.skills_kb is not None:
                     self.skills_kb.record_accepted_experience(
@@ -1001,23 +966,26 @@ class ParallelNestedWorkflowRunner:
                     req.target_scope,
                 )
             else:
+                reason = clean_history_text(rec.reject_reason)
+                # Runtime timeouts count on the board but are not evidence against the hypothesis.
+                is_transient_rej = any(t in reason for t in ("Connection refused", "timed out", "unrecognized arguments: ----"))
                 if rec.apply_mode != "precheck_reject" and not is_transient_rej:
                     self.consecutive_gpu_non_adopt += 1
                     self.task_notes.record_round_outcome(
                         round_num=rec.seq_id,
                         outcome_class="CANDIDATE_REJECTED",
                         hypothesis=f"[{self.role}] `{rec.target_scope}`: {rec.hypothesis}",
-                        result_summary=rec.reject_reason[:180],
+                        result_summary=reason[:180],
                     )
                     if self.skills_kb is not None:
                         self.skills_kb.record_negative_experience(
                             role=self.role,
                             model_name=snap["model_name"],
                             target_scope=rec.target_scope,
-                            reject_reason=rec.reject_reason,
+                            reject_reason=reason,
                         )
                 self.last_feedback = (
-                    f"STEP 6 REJECTED #{rec.seq_id} on `{rec.target_scope}` (mode={rec.apply_mode}): {rec.reject_reason}. "
+                    f"STEP 6 REJECTED #{rec.seq_id} on `{rec.target_scope}` (mode={rec.apply_mode}): {reason}. "
                     f"Real Eval Telemetry: {tel_str}{fleet_str}."
                 )
                 self.board.update_agent_status(

@@ -14,9 +14,8 @@ from redrsi_serve.board import (
     ROLE_WRITE_ACLS,
     _glob_matches,
     is_foreign_or_unused_file,
-    rejection_affects_decisions,
 )
-from redrsi_serve.cold_runtime import clean_launch
+from redrsi_serve.cold_runtime import clean_launch, legacy_screen_failure
 from redrsi_serve.investigator import TaskNotesManager
 
 
@@ -126,11 +125,10 @@ def load_universal_workflow_policy(repo_root: pathlib.Path) -> Dict[str, Any]:
         except Exception:
             pass
     return {
-        "policy_version": "cold-roi-fallback",
+        "policy_version": "v11.0-universal-nested",
         "coarse_to_fine_rules": [
-            "Rank hypotheses by measured bottleneck and expected benefit per total decision, queue, apply/recovery and evaluation time.",
             "Inspect workload_vs_launch_diagnostics and stage_waterfall first.",
-            "Avoid exact repeated proposals under unchanged conditions. A failure rules out its measured configuration, not an entire knob, source file or optimization family.",
+            "Never repeat rejected launch_overrides, env_overrides, or patches in harmful_and_tested_ledger.",
             "Ground every edit in real Profiler hotspots and verbatim source inspected via read_file_range / INSPECT_SOURCE.",
         ],
         "coupled_parameter_guards": [],
@@ -301,7 +299,7 @@ def summarize_board_breakers_and_ortho(
     file_fail_counts: Dict[str, int] = {}
     for r in rej_list:
         reason = str(r.get("reject_reason") or "")
-        if not rejection_affects_decisions(str(r.get("apply_mode") or ""), reason):
+        if "Duplicate patch" in reason or legacy_screen_failure(r.get("apply_mode"), reason, r.get("eval_telemetry")):
             continue
         scope = str(r.get("target_scope") or "")
         if scope.startswith("launch::"):

@@ -1,15 +1,17 @@
 """Offline model-boundary checks using the actual investigation, repair and decision paths."""
 
+import json
 from concurrent.futures import Future
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
 from types import SimpleNamespace
 from unittest import TestCase
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from redrsi_serve.board import PatchRequest, SharedOptimizationBoard
-from redrsi_serve.cold_runtime import cold_evaluation_costs
+from redrsi_serve.cold_runtime import decision_attempt
+from redrsi_serve.engine_taxonomy import format_engine_optimization_guide
 from redrsi_serve.investigator import InvestigationToolbox
 from redrsi_serve.orchestration.team import AGENT_TEAM_SPECS, DeepSeekAgentWorker
 from redrsi_serve.workflow_evolution import WorkflowAndFleetEvolver
@@ -31,7 +33,8 @@ class ColdPromptTests(TestCase):
         }
         self.board.update_runtime_context(
             {"single": {"chunked_prefill_size": 1024}}, 240, {"single": 8192},
-            {"hot_update": False, "workers": [{"graph_mode": "replay", "capabilities": {
+            {"hot_update": False, "decode": {"graph_recapture": True, "native_graph": True},
+             "workers": [{"graph_mode": "replay", "capabilities": {
                 "inspection": True, "hot_update": False, "graph_recapture": False,
             }}]},
         )
@@ -48,22 +51,39 @@ class ColdPromptTests(TestCase):
         )
         self.prompts = []
         self.requests = []
+        self.reason = "Full workload regression"
+        self.kb = Mock()
+        self.kb.build_role_context.return_value = ("", [], 0)
 
     def submit(self, req):
         self.requests.append(req)
         result = Future()
         result.set_result(self.board.record_attempt(
-            req, accepted=False, apply_mode="structural_reload", reject_reason="Full workload regression", gpu_eval_sec=281,
-            eval_telemetry={"full_ms": 1010, "accuracy_check": "passed", "rebound_call_counts": {},
+            req, accepted=False, apply_mode="structural_reload", reject_reason=self.reason, gpu_eval_sec=281,
+            eval_telemetry={"full_ms": 1010, "accuracy_check": "passed", "rebound_call_counts": {}, "queue_wait_sec": 7,
+                            "apply_mode": "structural_reload", "engine_diagnostics": {"worker": "ready"},
                             "phases_sec": {"cold_restart": 270, "rollback": 2}},
         ))
         return result
 
     def run_round(self, mode, *, static=False, investigation_only=False):
+        dynamic = mode == "parallel" and not static
+        implementation_sent = False
+
         def respond(system, user, **kwargs):
+            nonlocal implementation_sent
             self.prompts.append(system + "\n" + user)
+            implement = "Step 3/6: Implement" in system and not implementation_sent
+            decision = "Step 2/6: Analyze" in system or (dynamic and implement)
+            self.assertNotIn("ROI", system)
+            self.assertEqual("ROI" in user, decision)
+            self.assertEqual(runner.policy["coarse_to_fine_rules"][0] in user, decision)
+            self.assertEqual("mem_cache/radix_cache.py" in user, implement)
             proposal = {"summary": "Adjust prefill batching"}
             if "Bounded Investigative Coding Agent" in system:
+                if len(self.prompts) == 1:
+                    context, _ = json.JSONDecoder().raw_decode(user, user.index("{"))
+                    self.overview = context["runtime_overview"]
                 if investigation_only:
                     proposal.update(action="propose_candidate", implementation={
                         "eval_mode": "hot_fast",
@@ -75,14 +95,19 @@ class ColdPromptTests(TestCase):
                 else:
                     proposal["action"] = "propose_candidate"
             elif "Step 3/6: Implement" in system:
-                value = 2048 if "CPU 快速预检阶段被拦截" in user else 999
+                # Submit an invalid enum first. Repair must receive the offending key and value.
+                if implementation_sent:
+                    self.assertIn("chunked_prefill_size", user)
+                    self.assertIn("999", user)
+                value = 2048 if implementation_sent else 999
+                implementation_sent = True
                 proposal["launch_overrides"] = {"chunked_prefill_size": value}
             return proposal, 0.0, 0.0
 
-        dynamic = mode == "parallel" and not static
         spec = next(s for s in AGENT_TEAM_SPECS if s["role"] == "global_coordinator")
         runner = DeepSeekAgentWorker(
             spec=spec, llm=SimpleNamespace(chat_json_with_stats=respond), board=self.board,
+            skills_kb=self.kb,
             scheduler=SimpleNamespace(engine=SimpleNamespace(), submit=self.submit),
             engine_dir=self.engine, agent_mode=mode, team_mgr=SimpleNamespace(static_workflow_lock=static),
             evolver=WorkflowAndFleetEvolver(self.board.run_dir) if dynamic else None,
@@ -94,40 +119,42 @@ class ColdPromptTests(TestCase):
         request = self.requests[0]
         self.assertEqual(request.launch_updates, {"chunked_prefill_size": 2048})
         self.assertEqual(request.resolved_eval_tier, "cold_restart")
-        self.assertIn("Full workload regression", runner.last_feedback)
-        self.assertIn("accuracy_check", runner.last_feedback)
-        self.assertIn("full_ms", runner.last_feedback)
-        self.assertIn('"gpu_eval_sec": 281', runner.last_feedback)
-        self.assertIn('"rollback": 2', runner.last_feedback)
-        rejected = self.board.snapshot_for_agent("schedule")["rejected_blacklist"][-1]
-        self.assertEqual(rejected["phases_sec"]["cold_restart"], 270)
-        for prompt in self.prompts:
-            self.assertIn("cold_restart", prompt)
-            self.assertIn("frozen numerical and SLO", prompt)
-            self.assertIn("highest-ROI", prompt)
-            self.assertIn("Never reject or deprioritize a candidate solely because it requires a restart", prompt)
-            self.assertIn("excluded from the full-workload inference score", prompt)
+        self.assertIn(self.reason, runner.last_feedback)
+        feedback, _ = json.JSONDecoder().raw_decode(runner.last_feedback, runner.last_feedback.index("{"))
+        self.assertEqual(feedback["queue_wait_sec"], 7)
+        self.assertEqual(feedback["phases_sec"]["rollback"], 2)
+        self.assertEqual(feedback["engine_diagnostics"]["worker"], "ready")
+        self.assertEqual(feedback["full_ms"], 1010)
+        self.assertEqual(feedback["accuracy_check"], "passed")
+        self.assertNotIn("gpu_eval_sec", feedback)
+        self.non_adopt_streak = runner.consecutive_gpu_non_adopt
         all_text = "\n".join(self.prompts + [runner.last_feedback])
         for term in (
             "resident operator", "request_micro_probe", "required_probe", "hot_fast", "hot_sched",
             "hot_resident_launch_keys", "cold_restart_launch_keys", "banned_dead_symbols", "dead_path_hits",
-            "resident_buffer_rows", "graph_recapture", "hot_update", "hot_apply", '"gpu_eval_sec": 4.125',
+            "resident_buffer_rows", "graph_recapture", "hot_update", "hot_apply",
             "eval_mode", "probe_ms", "rebound_call_counts", "matched_wave_screen", "fast_probe",
         ):
             self.assertNotIn(term, all_text, term)
         for term in ("read_file_range", "inspect_runtime_state", "valid_launch_flags_schema", "inspection",
-                     "graph_mode", "gpu_queue", "live_batch_size", "rmsnorm_kernel", "full_p95_ms",
-                     "launch::max_running_requests", '"observed_cold_start_sec": 240',
-                     '"gpu_eval_sec": 251', '"queue_wait_sec": 28', '"cpu_precheck_sec": 1', '"cold_restart": 239'):
+                     "graph_mode", "gpu_queue", "live_batch_size", "rmsnorm_kernel"):
             self.assertIn(term, self.prompts[0], term)
         for term in ("fleet_actions", "fleet_health_summary", "available_specialist_roles",
                      "DYNAMIC FLEET AUTOSCALING"):
             self.assertEqual(term in all_text, dynamic, term)
-        self.assertIn("expected benefit per total decision, queue, apply/recovery and evaluation time", self.prompts[0])
-        if not investigation_only:
-            self.assertIn("Avoid exact repeated proposals under unchanged conditions", all_text)
-            self.assertIn("Temporary infrastructure failures are not negative performance evidence", all_text)
-            self.assertIn("尚未测试过的合法高价值优化点", self.prompts[-1])
+        overview = self.overview
+        self.assertTrue(overview["runtime_context"]["execution_capabilities"]["decode"]["native_graph"])
+        self.assertEqual(overview["runtime_context"]["observed_cold_start_sec"], 240)
+        historical, cold = overview["accepted_optimizations"]
+        self.assertEqual(historical["target_scope"], "launch::max_running_requests")
+        self.assertEqual(historical["eval_telemetry"]["full_p95_ms"], 970)
+        self.assertNotIn("gpu_eval_sec", historical)
+        self.assertEqual(cold["apply_mode"], "structural_reload")
+        self.assertEqual(cold["gpu_eval_sec"], 251)
+        self.assertEqual(cold["eval_telemetry"]["queue_wait_sec"], 28)
+        self.assertEqual(cold["eval_telemetry"]["cpu_precheck_sec"], 1)
+        self.assertEqual(cold["eval_telemetry"]["phases_sec"]["cold_restart"], 239)
+        self.assertNotIn("phases_sec", cold)
         self.assertEqual(self.board.accepted_ledger[0].eval_telemetry["probe_ms"], 4)
         self.assertEqual(self.board.accepted_ledger[0].hypothesis, "Prefer hot_fast")
         self.assertIn("hot_update", self.board.runtime_context["execution_capabilities"])
@@ -137,20 +164,45 @@ class ColdPromptTests(TestCase):
         text = self.run_round("parallel")
         self.assertIn("insufficient_evidence", text)
         self.assertNotIn("Step 2/6: Analyze", text)
-        self.assertIn("Invalid enum value", self.prompts[-1])
-        self.assertIn("Synthesize ONE highest-ROI lossless optimization", text)
-        self.assertIn("avoid `in_flight_claims_by_peers` and `harmful_and_tested_ledger`", text)
+        self.assertIn("in_flight_claims_by_peers", text)
+        self.assertIn("harmful_and_tested_ledger", text)
 
     def test_serial_analysis_and_repair(self):
         text = self.run_round("serial")
+        self.kb.record_negative_experience.assert_called_once()
+        self.assertEqual(self.non_adopt_streak, 1)
         self.assertIn("Step 2/6: Analyze", text)
-        self.assertIn("Invalid enum value", self.prompts[-1])
-        self.assertIn("Select ONE highest-ROI lossless optimization", text)
-        self.assertIn("and not in `harmful_and_tested_ledger`", text)
+        self.assertIn("harmful_and_tested_ledger", text)
 
     def test_screened_restart_costs_do_not_bias_cold_decisions(self):
         for legacy in ({"probe_ms": 10}, {"wave_ms": 12}, {"phases_sec": {"fast_probe": 1}}):
-            self.assertEqual(cold_evaluation_costs("structural_reload", 23, legacy), {})
+            result = decision_attempt({"apply_mode": "structural_reload", "gpu_eval_sec": 23,
+                                       "eval_telemetry": {**legacy, "full_ms": 80, "queue_wait_sec": 3}})
+            self.assertNotIn("gpu_eval_sec", result)
+            self.assertEqual(result["apply_mode"], "structural_reload")
+            self.assertEqual(result["eval_telemetry"]["full_ms"], 80)
+            self.assertEqual(result["eval_telemetry"]["queue_wait_sec"], 3)
+            self.assertNotIn("probe", json.dumps(result))
+            self.assertNotIn("wave_ms", json.dumps(result))
+
+    def test_timeout_is_feedback_without_negative_experience(self):
+        self.reason = "Request timed out"
+        self.run_round("parallel", investigation_only=True)
+        self.assertEqual(self.board.consecutive_gpu_no_gain, 1)
+        self.assertEqual(self.non_adopt_streak, 0)
+        self.kb.record_negative_experience.assert_not_called()
+
+    def test_guide_uses_backend_and_live_role_schema(self):
+        acl = {"allowed_launch_keys": ["max_num_seqs", "additional_config", "schedule_policy"],
+               "valid_launch_flags_schema": {"max_num_seqs": {}, "schedule_policy": {}, "compilation_config": {}}}
+        for kind in ("vllm", "vllm-ascend"):
+            guide = format_engine_optimization_guide(kind, acl)
+            for term in ("graph-replay", "vllm_ascend/worker", "@CustomOp.register", "max_num_seqs"):
+                self.assertIn(term, guide)
+            for term in ("eval_mode", "hot_fast", "hot_graph", "additional_config", "compilation_config", "schedule_policy"):
+                self.assertNotIn(term, guide)
+        self.assertIn("schedule_policy", format_engine_optimization_guide("sglang", acl))
+        self.assertNotIn("schedule_policy", format_engine_optimization_guide("sglang", {**acl, "engine_internal_only": True}))
 
     def test_static_team_has_no_scaling_actions(self):
         self.run_round("parallel", static=True)
