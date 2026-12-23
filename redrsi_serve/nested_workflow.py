@@ -31,7 +31,9 @@ from redrsi_serve.board import (
     is_foreign_or_unused_file,
     verify_role_write_acl_and_hygiene,
 )
-from redrsi_serve.cold_runtime import clean_history_text, decision_telemetry, legacy_screen_failure, resolve_cold
+from redrsi_serve.cold_runtime import (
+    clean_history_text, control_interruption, decision_telemetry, legacy_screen_failure, resolve_cold,
+)
 from redrsi_serve.engine_taxonomy import format_engine_optimization_guide
 from redrsi_serve.fast_screen import validate_topology_memory_coupling
 from redrsi_serve.investigator import (
@@ -929,6 +931,15 @@ class ParallelNestedWorkflowRunner:
             # =================================================================
             # STEP 6/6: DECIDE & PERSIST SHARED TASK NOTES
             # =================================================================
+            if not rec.accepted and control_interruption(rec.reject_reason):
+                self.last_feedback = (
+                    f"STEP 6 INTERRUPTED #{rec.seq_id} on `{rec.target_scope}`. {rec.reject_reason}. "
+                    "This interruption provides no performance verdict."
+                )
+                self.board.update_agent_status(
+                    self.agent_id, self.role, "6/6_interrupted", rec.reject_reason[:90], req.target_scope
+                )
+                return
             if not rec.accepted and legacy_screen_failure(rec.apply_mode, rec.reject_reason, rec.eval_telemetry):
                 return
             tel_str = json.dumps(decision_telemetry(rec.eval_telemetry), ensure_ascii=False)

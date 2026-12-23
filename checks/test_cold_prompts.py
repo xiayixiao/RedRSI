@@ -66,7 +66,7 @@ class ColdPromptTests(TestCase):
         ))
         return result
 
-    def run_round(self, mode, *, static=False, investigation_only=False):
+    def execute_round(self, mode, *, static=False, investigation_only=False):
         dynamic = mode == "parallel" and not static
         implementation_sent = False
 
@@ -114,7 +114,11 @@ class ColdPromptTests(TestCase):
         ).workflow_runner
         with patch.object(runner, "_get_or_refresh_digest", return_value={}):
             runner.run_one_workflow_round(Event())
+        return runner
 
+    def run_round(self, mode, *, static=False, investigation_only=False):
+        runner = self.execute_round(mode, static=static, investigation_only=investigation_only)
+        dynamic = mode == "parallel" and not static
         self.assertEqual(len(self.requests), 1, runner.last_feedback)
         request = self.requests[0]
         self.assertEqual(request.launch_updates, {"chunked_prefill_size": 2048})
@@ -191,6 +195,32 @@ class ColdPromptTests(TestCase):
         self.assertEqual(self.board.consecutive_gpu_no_gain, 1)
         self.assertEqual(self.non_adopt_streak, 0)
         self.kb.record_negative_experience.assert_not_called()
+
+    def test_interruption_is_feedback_without_a_negative_verdict(self):
+        def interrupt(req):
+            self.requests.append(req)
+            result = Future()
+            result.set_result(self.board.record_attempt(
+                req, accepted=False, apply_mode=mode, reject_reason=reason,
+            ))
+            return result
+
+        for mode, reason in (("runtime_error", "Scheduler error: temporary filesystem failure"),
+                             ("precheck_reject", "System stopped: budget"),
+                             ("structural_reload", "Runtime exception (rolled back): Engine startup cancelled")):
+            with self.subTest(reason=reason), patch.object(self, "submit", side_effect=interrupt):
+                runner = self.execute_round("parallel", investigation_only=True)
+                self.assertIn("INTERRUPTED", runner.last_feedback)
+                self.assertIn(reason, runner.last_feedback)
+                self.assertEqual(runner.consecutive_gpu_non_adopt, 0)
+                self.assertFalse(self.board.snapshot_for_agent("schedule")["rejected_blacklist"])
+                self.assertIsNone(self.board.check_duplicate(self.requests[-1]))
+                self.assertEqual(self.board.consecutive_gpu_no_gain, 0)
+                self.kb.record_negative_experience.assert_not_called()
+        notes = self.board.run_dir / "task_notes.json"
+        if notes.exists():
+            self.assertFalse(json.loads(notes.read_text())["falsified_hypotheses"])
+        self.assertEqual(len(self.board.rejected_ledger), 3)
 
     def test_guide_uses_backend_and_live_role_schema(self):
         acl = {"allowed_launch_keys": ["max_num_seqs", "additional_config", "schedule_policy"],

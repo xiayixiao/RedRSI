@@ -22,7 +22,7 @@ import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
-from redrsi_serve.cold_runtime import legacy_screen_failure
+from redrsi_serve.cold_runtime import audit_only_rejection
 
 READONLY_SPAWN_PATTERNS: Tuple[str, ...] = (
     "do not edit",
@@ -205,7 +205,7 @@ class WorkflowAndFleetEvolver:
             self._persist_unlocked()
 
     def record_preflight_block(self, agent_id: str, role: str, error_text: str) -> None:
-        if legacy_screen_failure("precheck_reject", error_text):
+        if audit_only_rejection("precheck_reject", error_text):
             return
         with self._lock:
             st = self.agent_stats.setdefault(agent_id, {"role": role})
@@ -245,7 +245,7 @@ class WorkflowAndFleetEvolver:
         tel = eval_telemetry or {}
         mode = apply_mode or tel.get("apply_mode") or ""
         with self._lock:
-            if not accepted and legacy_screen_failure(mode, reject_reason, tel):
+            if not accepted and audit_only_rejection(mode, reject_reason, tel):
                 # Retain the old offline diagnostic without publishing a ban, changing
                 # the generation, or charging a failure to the active specialist.
                 counts = tel.get("rebound_call_counts")

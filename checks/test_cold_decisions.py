@@ -144,6 +144,30 @@ class ColdDecisions(unittest.TestCase):
 
 
 class ColdMemory(unittest.TestCase):
+    def test_resumed_notes_and_role_experience_hide_interrupted_trials(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            notes = TaskNotesManager(root)
+            kb = RoleSkillsAndKnowledgeBase(root, root, "test")
+            for i, reason in enumerate((
+                "Runtime exception (rolled back): Engine startup stalled (85s; fast-aborted)",
+                "Scheduler error: temporary failure", "System stopped: budget",
+                "Runtime exception (rolled back): Engine startup cancelled",
+                "Lossless accuracy gate failed: mismatch",
+            ), 1):
+                notes.record_round_outcome(round_num=i, outcome_class="CANDIDATE_REJECTED",
+                                           hypothesis="norm", result_summary=reason)
+                kb.record_negative_experience("kernel_norm", "model", "norm", reason)
+            raw = {p: p.read_bytes() for p in (root / "task_notes.json", root / "scenario_experience.jsonl")}
+            view = TaskNotesManager(root).to_dict()
+            self.assertEqual([r["round"] for r in view["falsified_hypotheses"]], [5])
+            self.assertEqual([r["round"] for r in view["round_journal"]], [5])
+            text, _, hits = RoleSkillsAndKnowledgeBase(root, root, "test").build_role_context("kernel_norm")
+            self.assertEqual(hits, 1)
+            self.assertIn("mismatch", text)
+            for path, original in raw.items():
+                self.assertEqual(path.read_bytes(), original)
+
     def test_identical_legacy_and_cold_reasons_preserve_the_cold_finding_once(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)

@@ -15,7 +15,7 @@ from redrsi_serve.board import (
     _glob_matches,
     is_foreign_or_unused_file,
 )
-from redrsi_serve.cold_runtime import clean_launch, legacy_screen_failure
+from redrsi_serve.cold_runtime import audit_only_rejection, clean_launch
 from redrsi_serve.investigator import TaskNotesManager
 
 
@@ -299,7 +299,7 @@ def summarize_board_breakers_and_ortho(
     file_fail_counts: Dict[str, int] = {}
     for r in rej_list:
         reason = str(r.get("reject_reason") or "")
-        if "Duplicate patch" in reason or legacy_screen_failure(r.get("apply_mode"), reason, r.get("eval_telemetry")):
+        if "Duplicate patch" in reason or audit_only_rejection(r.get("apply_mode"), reason, r.get("eval_telemetry")):
             continue
         scope = str(r.get("target_scope") or "")
         if scope.startswith("launch::"):

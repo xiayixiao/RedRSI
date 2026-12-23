@@ -114,8 +114,31 @@ class ColdBoardHistory(unittest.TestCase):
         self.assertEqual(b.consecutive_gpu_no_gain, 2)
         agent = b.full_dict()["agents"][0]
         self.assertEqual((agent["submissions"], agent["gpu_evals"], agent["consecutive_rejects"]), (2, 2, 2))
-        self.reject(3, reason="Runtime exception (rolled back): Engine startup stalled (85s; fast-aborted)")
+        self.reject(3, reason="Runtime exception (rolled back): Engine startup timed out after 900s")
         self.assertTrue(b.should_stop()[0])
+
+    def test_retired_watchdog_and_its_duplicates_do_not_block_a_real_cold_retry(self):
+        reason = "Runtime exception (rolled back): Engine startup stalled (0 bytes log output for 85s; fast-aborted instead of waiting 260s)"
+        self.board.record_attempt(self.proposal(1), accepted=False, apply_mode="structural_reload",
+                                  reject_reason=reason, gpu_eval_sec=85,
+                                  eval_telemetry={"phases_sec": {"cold_restart": 85}, "measurement_scope": "screening_only"})
+        self.reject(1, "precheck_reject", "Duplicate patch (already rejected in #1: startup stalled)")
+        self.reject(1, "precheck_reject", "Duplicate patch (already rejected in #2)")
+        # Emulate old counters even when the raw journal still contains all three rows.
+        snap = json.loads(self.board.board_file.read_text())
+        snap.pop("agent_counters_from_seq")
+        snap.update(cold_counter_policy=2, consecutive_gpu_no_gain=1)
+        snap["agents"][0].update(submissions=3, gpu_evals=1, consecutive_rejects=1)
+        self.board.board_file.write_text(json.dumps(snap))
+        for b in (self.resume(), self.resume()):
+            self.assertIsNone(b.check_duplicate(self.proposal(1)))
+            self.assertFalse(b.snapshot_for_agent("schedule")["rejected_blacklist"])
+            self.assertEqual(b.consecutive_gpu_no_gain, 0)
+            self.assertEqual(b.agent_live["agent_schedule"]["gpu_evals"], 0)
+            self.assertEqual(b.full_dict(audit=True)["rejected_count"], 3)
+        self.reject(1, reason="Runtime exception (rolled back): Engine exited during startup")
+        self.assertIsNotNone(self.board.check_duplicate(self.proposal(1)))
+        self.assertEqual(self.board.consecutive_gpu_no_gain, 1)
 
     def test_ordinary_rejection_rules_differ_for_counters_ledger_and_summary(self):
         for i, reason in enumerate(("System stopped: budget", "Scheduler error: lost", "unrecognized arguments: ----")):
@@ -124,16 +147,35 @@ class ColdBoardHistory(unittest.TestCase):
         self.assertEqual(self.board.consecutive_gpu_no_gain, 0)
         self.assertEqual(self.board.full_dict()["agents"][0]["submissions"], 0)
         rows = self.board.snapshot_for_agent("schedule")["rejected_blacklist"]
-        self.assertEqual([row["seq_id"] for row in rows], [1, 2])
-        self.assertEqual(set(rows[0]), {"seq_id", "role", "target_scope", "hypothesis", "reject_reason"})
+        self.assertEqual(rows, [])
         self.reject(4, "precheck_reject", "Invalid value for eval_mode in application config")
         self.reject(4, "precheck_reject", "Duplicate patch (already rejected in #4)")
         self.assertEqual(self.board.full_dict()["agents"][0]["submissions"], 2)
         summary = summarize_board_breakers_and_ortho("schedule", self.board.full_dict(), self.root)
-        self.assertEqual(summary["failed_attempt_counts_by_key"], {"max_num_seqs": 4})
+        self.assertEqual(summary["failed_attempt_counts_by_key"], {"max_num_seqs": 2})
         b = self.resume()
+        rows = b.snapshot_for_agent("schedule")["rejected_blacklist"]
+        self.assertEqual([row["seq_id"] for row in rows], [4, 5])
+        self.assertEqual(set(rows[0]), {"seq_id", "role", "target_scope", "hypothesis", "reject_reason"})
         self.assertIsNone(b.check_duplicate(self.proposal(0)))
+        self.assertIsNone(b.check_duplicate(self.proposal(1)))
         self.assertIsNotNone(b.check_duplicate(self.proposal(2)))
+
+    def test_controller_cancellation_preserves_usage_and_existing_streak(self):
+        self.reject(1)
+        for i, stage in enumerate(("Engine", "PD", "Router"), 2):
+            self.reject(i, reason=f"Runtime exception (rolled back): {stage} startup cancelled")
+        for b in (self.board, self.resume()):
+            self.assertEqual(b.consecutive_gpu_no_gain, 1)
+            ag = b.agent_live["agent_schedule"]
+            self.assertEqual((ag["submissions"], ag["gpu_evals"], ag["consecutive_rejects"]), (4, 4, 1))
+            self.assertFalse(b.should_stop()[0])
+            self.assertEqual(b.full_dict(audit=True)["rejected_count"], 4)
+            self.assertEqual(b.full_dict()["rejected_count"], 1)
+            for i in (2, 3, 4):
+                self.assertIsNone(b.check_duplicate(self.proposal(i)))
+        self.reject(5, reason="Runtime exception (rollback incomplete): Engine startup cancelled")
+        self.assertIsNotNone(self.board.check_duplicate(self.proposal(5)))
 
     def test_only_duplicates_of_retired_attempts_and_failed_screens_are_filtered(self):
         self.reject(1, "hot_code", "slower")
@@ -171,6 +213,56 @@ class ColdBoardHistory(unittest.TestCase):
         b = self.resume()
         self.assertEqual(b.full_dict()["agents"][0]["submissions"], 32)
         self.assertEqual(b.full_dict()["rejected_count"], 30)
+        self.assertTrue(json.loads(b.board_file.read_text())["cold_counter_limits"]["incomplete_journal"])
+
+    def test_legacy_truncated_fleet_does_not_merge_worker_lifetimes(self):
+        self.reject(1)
+        self.reject(2)
+        self.board.record_fleet_event("remove", "agent_schedule", "schedule")
+        self.board.update_agent_status("agent_schedule", "schedule", "starting")
+        self.reject(3)
+        for i in range(21):
+            self.board.record_fleet_event("spawn", f"other_{i}", "schedule")
+        old = json.loads(self.board.board_file.read_text())
+        self.assertEqual(len(old["fleet_events"]), 20)
+        old.pop("agent_counters_from_seq")
+        old.pop("cold_counter_policy")
+        old["consecutive_gpu_no_gain"] = 0
+        self.board.board_file.write_text(json.dumps(old))
+        for b in (self.resume(), self.resume()):
+            self.assertEqual(b.consecutive_gpu_no_gain, 3)
+            self.assertEqual(b.agent_live["agent_schedule"]["gpu_evals"], 1)
+            self.assertEqual(b.agent_live["agent_schedule"]["consecutive_rejects"], 1)
+            saved = json.loads(b.board_file.read_text())
+            self.assertIn("agent_schedule", saved["cold_counter_limits"]["preserved_agent_totals"])
+
+    def test_persisted_lifetime_survives_fleet_window_and_policy_migration(self):
+        self.reject(1)
+        self.board.record_fleet_event("remove", "agent_schedule", "schedule")
+        self.board.update_agent_status("agent_schedule", "schedule", "starting")
+        self.reject(2)
+        for i in range(21):
+            self.board.record_fleet_event("spawn", f"other_{i}", "schedule")
+        old = json.loads(self.board.board_file.read_text())
+        self.assertEqual(old["agent_counters_from_seq"]["agent_schedule"], 2)
+        old["cold_counter_policy"] = 2
+        old["agents"][0].update(submissions=99, gpu_evals=99, consecutive_rejects=99)
+        self.board.board_file.write_text(json.dumps(old))
+        for b in (self.resume(), self.resume()):
+            self.assertEqual(b.consecutive_gpu_no_gain, 2)
+            self.assertEqual(b.agent_live["agent_schedule"]["gpu_evals"], 1)
+            self.assertEqual(b.agent_live["agent_schedule"]["consecutive_rejects"], 1)
+
+    def test_resume_before_first_submission_has_a_lifetime_boundary(self):
+        # Token usage is buffered until the next board checkpoint.
+        self.board.record_agent_token_usage("another", 10, 15)
+        self.board.update_agent_status("agent_schedule", "schedule", "starting")
+        b = self.resume()
+        self.assertEqual(b.agent_live["another"]["total_tokens"], 25)
+        self.reject(1)
+        snapshot = json.loads(b.board_file.read_text())
+        self.assertEqual(snapshot["agent_counters_from_seq"], {"agent_schedule": 1, "another": 1})
+        self.assertNotIn("cold_counter_limits", snapshot)
 
     def test_evolution_counts_runtime_timeouts_but_not_noop_or_duplicate(self):
         ev = WorkflowAndFleetEvolver(self.root)
@@ -219,6 +311,22 @@ class ColdBoardHistory(unittest.TestCase):
         cfg = ev.get_agent_workflow_config("a", "schedule")
         self.assertEqual(cfg["evolved_guardrails"], [])
         self.assertEqual(cfg["dead_symbols"], [])
+
+    def test_interruption_does_not_change_workflow_stats_or_exploration_advice(self):
+        ev = WorkflowAndFleetEvolver(self.root)
+        for i, reason in enumerate(("Scheduler error: disk", "System stopped: budget",
+                                    "Runtime exception (rolled back): Engine startup cancelled",
+                                    "Runtime exception (rolled back): Engine startup stalled (85s; fast-aborted)")):
+            self.reject(i, reason=reason)
+            ev.record_preflight_block("a", "schedule", reason)
+            ev.record_attempt_outcome(agent_id="a", role="schedule", target_scope="launch::max_num_seqs",
+                                      accepted=False, speedup_pct=0, after_tok_s=None, reject_reason=reason,
+                                      eval_telemetry={}, apply_mode="structural_reload", current_commit="base")
+        self.assertEqual(ev.agent_stats, {})
+        self.assertEqual(ev.generation, 1)
+        raw = json.loads(self.board.board_file.read_text())
+        summary = summarize_board_breakers_and_ortho("schedule", raw, self.root)
+        self.assertEqual(summary["failed_attempt_counts_by_key"], {})
 
     def test_cli_schema_does_not_expose_fast_start(self):
         schema = {

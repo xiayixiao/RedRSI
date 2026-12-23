@@ -124,6 +124,21 @@ _RETIRED_MEASUREMENTS = {
     "hot_update", "graph_recapture",
 }
 
+_CANCELLED_STARTUPS = {
+    f"Runtime exception (rolled back): {stage} startup cancelled"
+    for stage in ("Engine", "PD", "Router")
+}
+
+
+def cancelled_startup(reason):
+    """The controller stopped a GPU trial and the engine completed rollback."""
+    return reason in _CANCELLED_STARTUPS
+
+
+def control_interruption(reason):
+    """No candidate verdict. A genuine boot timeout or failed rollback is distinct."""
+    return (reason or "").startswith(("Scheduler error:", "System stopped:")) or cancelled_startup(reason)
+
 
 def legacy_screen_failure(mode, reason, telemetry=None, retired_rounds=()):
     """Identify the cause of an obsolete verdict, independently of retry/counting rules."""
@@ -141,6 +156,10 @@ def legacy_screen_failure(mode, reason, telemetry=None, retired_rounds=()):
             or "full_ms" in tel or tel.get("measurement_scope") == "full_workload"
             or message.startswith("insufficient full-bench speedup")):
         return False
+    # Only the retired no-log watchdog emitted this pair. Cold startup can take
+    # longer than 85s, and its real timeout and startup errors remain actionable.
+    if "engine startup stalled (" in message and "fast-aborted" in message:
+        return True
     if _SCREEN_PHASES.intersection(phases) or ("hot_apply" in phases and "cold_restart" not in phases):
         return True
     return message.startswith(("fastprobe ", "matchedwave ")) or any(text in message for text in (
@@ -152,6 +171,10 @@ def legacy_screen_failure(mode, reason, telemetry=None, retired_rounds=()):
         "dead-branch fast reject", "evolved dead-symbol guardrail", "slo error in fastprobe",
         "fastprobe rejected", "fastprobe failed", "matchedwave rung-", "matchedwave screen",
     ))
+
+
+def audit_only_rejection(mode, reason, telemetry=None, retired_rounds=()):
+    return control_interruption(reason) or legacy_screen_failure(mode, reason, telemetry, retired_rounds)
 
 
 def decision_telemetry(telemetry):
@@ -196,7 +219,10 @@ def clean_history_text(text):
 
 def retired_advice(text):
     """Old free-text notes can carry instructions even without an attempt ID."""
-    message = str(text or "").lower()
+    raw = str(text or "")
+    if control_interruption(raw) or control_interruption(raw.partition(" rejected: ")[2]):
+        return True
+    message = raw.lower()
     return legacy_screen_failure("", message) or any(term in message for term in (
         "hot-swap", "hot swap", "resident operator", "request_micro_probe", "weight-resident",
         "graph recapture", "recapture_decode_graph", "weight_cache_mode", "fastprobe", "matchedwave",
@@ -217,7 +243,7 @@ def legacy_rejection_index(run_dir):
                         continue
                     reason = str(attempt.get("reject_reason") or "")
                     key = (attempt.get("role"), attempt.get("target_scope"), reason[:150])
-                    if legacy_screen_failure(attempt.get("apply_mode"), reason, attempt.get("eval_telemetry"), rounds):
+                    if audit_only_rejection(attempt.get("apply_mode"), reason, attempt.get("eval_telemetry"), rounds):
                         rounds.add(attempt["seq_id"])
                         retired.add(key)
                     else:
