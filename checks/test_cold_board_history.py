@@ -38,6 +38,23 @@ class ColdBoardHistory(unittest.TestCase):
         self.assertTrue(self.board.restore_from_existing())
         return self.board
 
+    def legacy_failure_snapshot(self, counted):
+        """Commit 1 included watchdog aborts but excluded controller errors."""
+        saved = json.loads(self.board.board_file.read_text())
+        for key in ("cold_counter_policy", "cold_counters_through_seq", "agent_counters_from_seq",
+                    "cold_counter_limits", "evaluation_mode"):
+            saved.pop(key, None)
+        saved["consecutive_gpu_no_gain"] = counted
+        saved["agents"][0].update(submissions=counted, gpu_evals=counted, consecutive_rejects=counted)
+        self.board.board_file.write_text(json.dumps(saved))
+        return saved
+
+    def assert_failure_totals(self, expected):
+        self.assertEqual(self.board.consecutive_gpu_no_gain, expected)
+        agent = self.board.snapshot_for_agent("global_coordinator")["fleet_health_summary"][0]
+        self.assertEqual((agent["submissions"], agent["gpu_evals"], agent["consecutive_rejects"]),
+                         (expected, expected, expected))
+
     def test_legacy_failures_and_duplicate_chains_are_audit_only(self):
         self.reject(1, "hot_code", "Dead-branch fast reject")
         self.reject(1, "precheck_reject", "Duplicate patch (already rejected in #1: Dead-branch fast reject)")
@@ -202,6 +219,80 @@ class ColdBoardHistory(unittest.TestCase):
         self.assertEqual(len(b.rejected_ledger), 32)
         self.assertEqual(b.full_dict()["rejected_count"], 30)
         self.assertEqual(b.full_dict()["agents"][0]["submissions"], 31)
+
+    def test_commit1_controller_errors_do_not_hide_a_complete_agent_history(self):
+        self.reject(1)
+        self.reject(2, reason="Runtime exception (rolled back): Engine startup stalled (85s; fast-aborted)")
+        self.reject(3, "runtime_error", "Scheduler error: temporary filesystem failure")
+        self.legacy_failure_snapshot(2)
+        self.resume()
+        self.assert_failure_totals(1)
+        self.assertIsNone(self.board.check_duplicate(self.proposal(2)))
+        self.assertEqual(self.board.full_dict(audit=True)["rejected_count"], 3)
+        self.resume()
+        self.assert_failure_totals(1)
+
+    def test_repair_v3_preserved_totals_with_unknown_boundary(self):
+        self.reject(1)
+        self.reject(2, reason="Engine startup stalled (85s; fast-aborted)")
+        self.reject(3, "precheck_reject", "System stopped: budget")
+        self.reject(4, "precheck_reject", "Cold-restart rate gate: waiting")
+        self.reject(5, "precheck_reject", "Connection refused")
+        saved = self.legacy_failure_snapshot(2)
+        saved.update(cold_counter_policy=3, cold_counters_through_seq=5, consecutive_gpu_no_gain=1,
+                     agent_counters_from_seq={"agent_schedule": None},
+                     cold_counter_limits={"incomplete_journal": False, "preserved_agent_totals": ["agent_schedule"]})
+        self.board.board_file.write_text(json.dumps(saved))
+        self.resume()
+        self.assert_failure_totals(1)
+        self.assertNotIn("cold_counter_limits", json.loads(self.board.board_file.read_text()))
+
+    def test_completed_journal_retries_migration_without_new_attempts(self):
+        self.board.max_consecutive_no_gain = 0
+        self.reject(1, reason="Engine startup stalled (85s; fast-aborted)")
+        for i in range(2, 32):
+            self.reject(i)
+        self.legacy_failure_snapshot(31)
+        journal = self.root / "attempts.jsonl"
+        original = journal.read_bytes()
+        journal.unlink()
+        for _ in range(2):
+            self.resume()
+            self.assert_failure_totals(31)
+            self.assertTrue(json.loads(self.board.board_file.read_text())["cold_counter_limits"]["incomplete_journal"])
+        journal.write_bytes(original)
+        for _ in range(2):
+            self.resume()
+            self.assert_failure_totals(30)
+            self.assertNotIn("cold_counter_limits", json.loads(self.board.board_file.read_text()))
+            self.assertEqual(journal.read_bytes(), original)
+        self.board.max_consecutive_no_gain = 32
+        self.reject(32)
+        self.assertFalse(self.board.should_stop()[0])
+        self.reject(33)
+        self.assertTrue(self.board.should_stop()[0])
+
+    def test_repair_incomplete_v3_after_new_attempts_and_journal_backfill(self):
+        self.board.max_consecutive_no_gain = 0
+        self.reject(1, reason="Engine startup stalled (85s; fast-aborted)")
+        for i in range(2, 32):
+            self.reject(i)
+        saved = self.legacy_failure_snapshot(31)
+        saved.update(cold_counter_policy=3, cold_counters_through_seq=31,
+                     agent_counters_from_seq={"agent_schedule": None},
+                     cold_counter_limits={"incomplete_journal": True, "preserved_agent_totals": ["agent_schedule"]})
+        self.board.board_file.write_text(json.dumps(saved))
+        journal = self.root / "attempts.jsonl"
+        missing, tail = journal.read_bytes().split(b"\n", 1)
+        journal.write_bytes(tail)
+        self.resume()
+        self.board.max_consecutive_no_gain = 0
+        self.reject(32)
+        self.assert_failure_totals(32)
+        journal.write_bytes(missing + b"\n" + journal.read_bytes())
+        self.resume()
+        self.assert_failure_totals(31)
+        self.assertEqual(len(self.board.rejected_ledger), 32)
 
     def test_migration_does_not_replace_saved_cold_totals_with_a_partial_journal(self):
         for i in range(32):

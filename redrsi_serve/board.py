@@ -51,7 +51,7 @@ from redrsi_serve.governance.sandbox import (
 # ---------------------------------------------------------------------------
 
 _COUNTERS = ("submissions", "gpu_evals", "accepts", "consecutive_rejects", "dead_path_hits", "win_rate_pct")
-_COLD_COUNTER_POLICY = 3
+_COLD_COUNTER_POLICY = 4
 _FLEET_EVENT_WINDOW = 20
 
 
@@ -63,6 +63,17 @@ def _counts_on_board(rec: AttemptRecord) -> bool:
         return False
     return rec.apply_mode != "precheck_reject" or not any(
         t in rec.reject_reason for t in ("Connection refused", "timed out")
+    )
+
+
+def _counted_by_commit1(rec: AttemptRecord) -> bool:
+    """Match historical submissions only when inferring a missing lifetime boundary."""
+    # Commit 1 counted the 85s watchdog as a submission, but skipped these
+    # controller failures even though it still wrote them to attempts.jsonl.
+    if rec.accepted:
+        return True
+    return _counts_on_board(rec) and not any(
+        token in rec.reject_reason for token in ("Cold-restart rate gate", "System stopped:", "Scheduler error:")
     )
 
 
@@ -218,7 +229,9 @@ class SharedOptimizationBoard:
         for aid in self.agent_live:
             self._agent_first_seq.setdefault(aid, None)
         self._incomplete_counter_journal = bool((snapshot.get("cold_counter_limits") or {}).get("incomplete_journal"))
-        if (snapshot.get("cold_counter_policy") == _COLD_COUNTER_POLICY
+        # Backfilling missing rows need not change the last sequence number.
+        if (not self._incomplete_counter_journal
+                and snapshot.get("cold_counter_policy") == _COLD_COUNTER_POLICY
                 and snapshot.get("cold_counters_through_seq") == self._seq):
             return
 
@@ -229,13 +242,16 @@ class SharedOptimizationBoard:
         )
         if self._incomplete_counter_journal:
             return
-        if "agent_counters_from_seq" not in snapshot and len(self.fleet_events) < _FLEET_EVENT_WINDOW:
-            # Old snapshots have no sequence boundary. A saved submission for
-            # every row proves that replay will not merge a previous lifetime.
-            totals = Counter(r.agent_id for r in self.accepted_ledger + self.rejected_ledger)
+        if len(self.fleet_events) < _FLEET_EVENT_WINDOW:
+            # A partial migration (including v3) can already have stored a null
+            # boundary. Reconsider those IDs only, preserving any known starts.
+            totals = Counter(
+                r.agent_id for r in self.accepted_ledger + self.rejected_ledger if _counted_by_commit1(r)
+            )
             removed = {e.get("agent_id") for e in self.fleet_events if e.get("op") == "remove"}
             for aid, ag in self.agent_live.items():
-                if aid not in removed and totals[aid] == ag.get("submissions"):
+                if (self._agent_first_seq[aid] is None and aid not in removed
+                        and totals[aid] == ag.get("submissions")):
                     self._agent_first_seq[aid] = 1
         self._rebuild_cold_counters()
 
